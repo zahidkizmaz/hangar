@@ -38,4 +38,4 @@ ureq = { version = "3.5.1", default-features = false, features = ["rustls"] }
 [package.metadata.bin]
 cargo-nextest = { version = "0.9.151", locked = true }
 cargo-llvm-cov = { version = "0.9.1", locked = true }
-cargo-deny = { version = "0.20.2", locked = true }
+cargo-deny = { version = "0.22.0", locked = true }
