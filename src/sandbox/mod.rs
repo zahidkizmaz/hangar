@@ -6,6 +6,7 @@
 pub(crate) mod fake;
 mod msb;
 
+use std::collections::BTreeMap;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -146,7 +147,8 @@ pub(crate) struct VmSpec<'a> {
     /// Folders that need a filesystem of their own, never an overlay
     /// (Docker's storage stacks overlays); created by `ensure_volume`.
     pub(crate) volumes: &'a [Volume<'a>],
-    pub(crate) init: Option<&'a str>,
+    /// Fresh on every boot: nothing in them outlives a restart.
+    pub(crate) tmpfs: &'a [&'a str],
     pub(crate) egress: Egress,
     pub(crate) publish: &'a [(u16, u16)],
     pub(crate) mounts: &'a [Mount<'a>],
@@ -214,6 +216,9 @@ pub(crate) trait Sandbox {
     ) -> Command;
 
     fn image_present(&self, image: &str) -> bool;
+
+    /// The image's labels, pulled first if it isn't present.
+    fn image_labels(&self, image: &str) -> Result<BTreeMap<String, String>>;
 
     fn load_image(&self, tag: &str, archive: Stdio) -> Result<()>;
 

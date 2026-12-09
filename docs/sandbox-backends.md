@@ -43,14 +43,15 @@ hangar's security model depends on every backend providing all of these:
 8. `VmSpec.env` and `exec` argv are visible on the host: non-secret only.
    A failed `exec`'s error carries the command's stderr.
 
-The bay image (not the backend) is a NixOS system
-(`nix/bay/configuration.nix`): systemd at `/sbin/init`, `nix`,
-`systemctl` and `docker` in `/run/current-system/sw/bin`, and the user
-`pilot` (uid 1000, gid 1000, home `/home/pilot`). The backend hands PID 1
-to `VmSpec.init` once its own setup is done, on a `/run` tmpfs of its
-own, and never restores a snapshot (msb's lose `--init`). It runs `exec`
-as `pilot` by name and presents the bay's home and user mounts as owned
-by it (`Mount.owner`).
+The bay image (not the backend) only meets the guest contract in
+[configuration.md](configuration.md#custom-images); hangar adds the
+user `pilot` (uid 1000, gid 1000, home `/home/pilot`) at boot. The
+backend boots the image with no init system of its own choosing, mounts
+a fresh tmpfs at each `VmSpec.tmpfs` path, and keeps processes started
+with `setsid` running after the `exec` that started them returns. It
+runs `exec` as `pilot` by name, presents the bay's home and user mounts
+as owned by it (`Mount.owner`), and reports an image's labels
+(`image_labels`).
 
 A firewall inside the VM doesn't satisfy 1: whoever can run docker there
 is effectively root.

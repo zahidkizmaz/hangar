@@ -13,7 +13,7 @@ use crate::process;
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Created {
     pub(crate) name: String,
-    pub(crate) init: Option<String>,
+    pub(crate) tmpfs: Vec<String>,
     pub(crate) entrypoint: Option<String>,
     pub(crate) volumes: Vec<String>,
     pub(crate) egress: Egress,
@@ -28,6 +28,7 @@ pub(crate) struct FakeSandbox {
     pub(crate) stdins: RefCell<Vec<Vec<u8>>>,
     pub(crate) created: RefCell<Vec<Created>>,
     pub(crate) images: RefCell<Vec<String>>,
+    pub(crate) labels: RefCell<BTreeMap<String, BTreeMap<String, String>>>,
     pub(crate) volumes: RefCell<BTreeSet<String>>,
     pub(crate) replies: RefCell<Vec<(String, String)>>,
     pub(crate) replies_once: RefCell<Vec<(String, Option<String>)>>,
@@ -65,20 +66,20 @@ impl FakeSandbox {
             .collect()
     }
 
+    pub(crate) fn set_labels(&self, image: &str, labels: &[(&str, &str)]) {
+        let labels = labels
+            .iter()
+            .map(|(key, value)| ((*key).into(), (*value).into()))
+            .collect();
+        self.labels.borrow_mut().insert(image.into(), labels);
+    }
+
     pub(crate) fn set(&self, vm: &str, state: BoxState) {
         self.states.borrow_mut().insert(vm.to_string(), state);
     }
 
     fn record(&self, call: String) {
         self.calls.borrow_mut().push(call);
-    }
-}
-
-fn booted(call: &str) -> Vec<u8> {
-    if call.contains("hangar-booted") {
-        b"running\n".to_vec()
-    } else {
-        Vec::new()
     }
 }
 
@@ -102,7 +103,7 @@ impl Sandbox for FakeSandbox {
         self.record(format!("create {}", spec.name));
         self.created.borrow_mut().push(Created {
             name: spec.name.into(),
-            init: spec.init.map(String::from),
+            tmpfs: spec.tmpfs.iter().map(|path| (*path).into()).collect(),
             entrypoint: spec.entrypoint.map(String::from),
             volumes: spec
                 .volumes
@@ -201,10 +202,7 @@ impl Sandbox for FakeSandbox {
             .borrow()
             .iter()
             .find(|(pattern, _)| call.contains(pattern.as_str()))
-            .map_or_else(
-                || booted(&call),
-                |(_, reply)| reply.clone().into_bytes(),
-            );
+            .map_or_else(Vec::new, |(_, reply)| reply.clone().into_bytes());
         self.record(call);
         Ok(reply)
     }
@@ -228,6 +226,13 @@ impl Sandbox for FakeSandbox {
 
     fn image_present(&self, image: &str) -> bool {
         self.images.borrow().iter().any(|loaded| loaded == image)
+    }
+
+    /// `set_labels("*", …)` answers for any image without its own.
+    fn image_labels(&self, image: &str) -> Result<BTreeMap<String, String>> {
+        let labels = self.labels.borrow();
+        let found = labels.get(image).or_else(|| labels.get("*"));
+        Ok(found.cloned().unwrap_or_default())
     }
 
     fn load_image(&self, tag: &str, _archive: Stdio) -> Result<()> {

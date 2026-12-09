@@ -14,6 +14,7 @@ use crate::bay::{self, Bay, PILOT, VM_HOME};
 use crate::config::{self, BaySettings, Paths, valid_name};
 use crate::error::{Context, Error, Result, bail};
 use crate::files::{self, Copied, Request};
+use crate::guest::{self, RUN_LOGS};
 use crate::hangar::Hangar;
 use crate::lifecycle::{Change, Outcome, Resource};
 use crate::prompt::Prompt;
@@ -695,7 +696,7 @@ pub(crate) fn logs(
         return tail(&hangar.state_root.join(LOG_FILE), follow);
     };
     match target(hangar, name)? {
-        Target::Bay(bay) => journal(hangar, &bay, app, follow),
+        Target::Bay(bay) => run_logs(hangar, &bay, app, follow),
         Target::Proxy(..) if app.is_some() => {
             bail!("proxy {name} has no apps")
         }
@@ -706,19 +707,32 @@ pub(crate) fn logs(
     }
 }
 
-fn journal(
+fn run_logs(
     hangar: &Hangar,
     bay: &Bay,
     app: Option<&str>,
     follow: bool,
 ) -> Result<()> {
-    let unit = match app {
-        None => bay::run_unit("*"),
-        Some(app) if bay.settings.run.contains_key(app) => bay::run_unit(app),
+    let mut tail = vec!["tail".to_string(), "-n".into(), LOG_LINES.to_string()];
+    if follow {
+        tail.push("-f".into());
+    }
+    let args = match app {
+        None => {
+            let all = format!("exec {} {}/*.log", tail.join(" "), RUN_LOGS);
+            vec!["sh".into(), "-c".into(), all]
+        }
+        Some(app)
+            if app == guest::DOCKERD_RUN
+                || bay.settings.run.contains_key(app) =>
+        {
+            tail.push(guest::run_log(app));
+            tail
+        }
         Some(app) if bay.settings.apps.iter().any(|on| on.name == app) => {
             bail!(
-                "{app} has no long-running unit in bay {0}, so it has no \
-                 log: it only runs setup ('hangar setup {0} {app}')",
+                "{app} doesn't keep running in bay {0}, so it has no log: \
+                 it only runs setup ('hangar setup {0} {app}')",
                 bay.name
             );
         }
@@ -730,16 +744,9 @@ fn journal(
         }
     };
     require_running(hangar, bay)?;
-    let mut args = ["journalctl", "--user", "-u", &unit, "--no-pager", "-n"]
-        .map(String::from)
-        .to_vec();
-    args.push(LOG_LINES.to_string());
-    if follow {
-        args.push("-f".into());
-    }
     let tty = io::stdin().is_terminal();
     if !process::status(&mut pilot_shell(hangar, bay, &args, tty))?.success() {
-        bail!("can't read the journal of bay {}", bay.name);
+        bail!("can't read the logs of bay {}", bay.name);
     }
     Ok(())
 }
@@ -1476,18 +1483,22 @@ mod tests {
     }
 
     #[test]
-    fn logs_follow_a_bay_journal() {
+    fn logs_follow_a_bay_runs_log_files() {
         let sandbox = settled();
-        let hangar = running_web("cmd-journal", &sandbox);
-        let error = logs(&hangar, Some("default"), None, true).unwrap_err();
-        assert_eq!(error.to_string(), "can't read the journal of bay default");
+        let hangar = running_web("cmd-run-logs", &sandbox);
+        let error = logs(&hangar, Some("default"), None, false).unwrap_err();
+        assert_eq!(error.to_string(), "can't read the logs of bay default");
+        assert_eq!(
+            sandbox.changes().pop().unwrap(),
+            "shell pilot@hangar-bay-default sh -c exec tail -n 200 \
+             /var/lib/hangar/runs/*.log"
+        );
         sandbox.shell_succeeds.set(true);
         logs(&hangar, Some("default"), Some("web"), true).unwrap();
-        let journal = sandbox.changes().pop().unwrap();
         assert_eq!(
-            journal,
-            "shell pilot@hangar-bay-default journalctl --user -u \
-             hangar-run-web.service --no-pager -n 200 -f"
+            sandbox.changes().pop().unwrap(),
+            "shell pilot@hangar-bay-default tail -n 200 -f \
+             /var/lib/hangar/runs/web.log"
         );
     }
 
@@ -1530,7 +1541,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "login-only has no long-running unit in bay default, so it has \
+            "login-only doesn't keep running in bay default, so it has \
              no log: it only runs setup ('hangar setup default login-only')"
         );
         let error =

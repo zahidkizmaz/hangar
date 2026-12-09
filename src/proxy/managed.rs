@@ -6,7 +6,7 @@ use std::path::{Component, PathBuf};
 use std::time::Duration;
 
 use super::{Health, Managed, ManagedVm, Proxy, proxy_vm};
-use crate::bay::{Probe, remove_if_present, wait};
+use crate::bay::{remove_if_present, wait};
 use crate::error::{Context, Error, Result, bail};
 use crate::hangar::Hangar;
 use crate::lifecycle::{self, Outcome, Plan, step};
@@ -88,10 +88,10 @@ fn reconcile(
     step(&owner, "boot", || wait_exec(hangar, name, timeout, pause))?;
     step(&owner, "start", || managed.start(sandbox, &proxy_vm(name)))?;
     let answer = wait(timeout, pause, || match proxy.health() {
-        Health::Up => Probe::Done,
-        Health::Down(why) => Probe::Pending(why),
+        Health::Up => Ok(()),
+        Health::Down(why) => Err(why),
     });
-    if answer != Probe::Done {
+    if answer.is_err() {
         return Err(Error::new(format!(
             "proxy {name} didn't come up; see 'hangar logs {name}'"
         )));
@@ -246,7 +246,7 @@ fn create(
         disk: None,
         entrypoint: vm.entrypoint.as_deref(),
         volumes: &[],
-        init: None,
+        tmpfs: &[],
         egress: vm.egress(),
         publish: &publish,
         mounts: &mounts,
@@ -268,15 +268,11 @@ fn wait_exec(
         &["/bin/sh", "-c", "true"],
         None,
     ) {
-        Ok(_) => Probe::Done,
-        Err(error) => Probe::Pending(error.to_string()),
+        Ok(_) => Ok(()),
+        Err(error) => Err(error.to_string()),
     };
-    match wait(timeout, pause, ready) {
-        Probe::Pending(last) | Probe::Failed(last) => {
-            bail!("{vm} didn't answer exec: {last}")
-        }
-        Probe::Done => Ok(()),
-    }
+    wait(timeout, pause, ready)
+        .map_err(|last| Error::new(format!("{vm} didn't answer exec: {last}")))
 }
 
 #[cfg(test)]

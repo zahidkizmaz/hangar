@@ -1,4 +1,4 @@
-name: bay image and release
+name: bay images and release
 
 on:
   push:
@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  IMAGE: ghcr.io/${{ github.repository_owner }}/hangar-bay
+  REGISTRY: ghcr.io/${{ github.repository_owner }}
 
 jobs:
   build:
@@ -22,10 +22,13 @@ jobs:
     timeout-minutes: 60
     strategy:
       matrix:
-        include:
+        platform:
           - {runner: ubuntu-26.04, system: x86_64-linux, arch: amd64}
           - {runner: ubuntu-26.04-arm, system: aarch64-linux, arch: arm64}
-    runs-on: ${{ matrix.runner }}
+        image:
+          - {output: bay-base-image, name: hangar-bay-base}
+          - {output: bay-image, name: hangar-bay}
+    runs-on: ${{ matrix.platform.runner }}
     permissions:
       contents: read
       packages: write
@@ -36,27 +39,31 @@ jobs:
       - uses: DeterminateSystems/determinate-nix-action@4b040423529d49b1a19ba918742e0aa9aa95031a # v3.24.3
       # No Nix cache: a published image must not build from a cache that
       # pull requests can write to.
-      - run: nix build ".#packages.$SYSTEM.bay-image"
+      - run: nix build ".#packages.$SYSTEM.$OUTPUT"
         env:
-          SYSTEM: ${{ matrix.system }}
+          SYSTEM: ${{ matrix.platform.system }}
+          OUTPUT: ${{ matrix.image.output }}
       - name: SBOM
         env:
-          ARCH: ${{ matrix.arch }}
+          SBOM: sbom-${{ matrix.image.name }}-${{ matrix.platform.arch }}
         run: >-
-          nix run --inputs-from . nixpkgs#sbomnix -- ./result --cdx "sbom-$ARCH.cdx.json"
+          nix run --inputs-from . nixpkgs#sbomnix -- ./result --cdx "$SBOM.cdx.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sbom-${{ matrix.arch }}
-          path: sbom-${{ matrix.arch }}.cdx.json
-      - name: push ${{ matrix.arch }}
+          name: sbom-${{ matrix.image.name }}-${{ matrix.platform.arch }}
+          path: sbom-${{ matrix.image.name }}-${{ matrix.platform.arch }}.cdx.json
+      # The base image is a tarball, the dev image a script that streams one.
+      - name: push ${{ matrix.image.name }} ${{ matrix.platform.arch }}
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ARCH: ${{ matrix.arch }}
+          IMAGE: ${{ env.REGISTRY }}/${{ matrix.image.name }}
+          ARCH: ${{ matrix.platform.arch }}
         run: |
           skopeo() { nix run --inputs-from . nixpkgs#skopeo -- "$@"; }
           echo "$TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" \
             --password-stdin
-          ./result | gzip --fast | skopeo copy docker-archive:/dev/stdin \
+          { if [ -x result ]; then ./result; else cat result; fi; } |
+            gzip --fast | skopeo copy docker-archive:/dev/stdin \
             "docker://$IMAGE:$GITHUB_SHA-$ARCH"
 
   manifest:
@@ -73,15 +80,19 @@ jobs:
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'latest' }}
+        # Releases pin hangar-bay's digest, the default bay image.
         run: |
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" \
             --password-stdin
-          docker buildx imagetools create \
-            -t "$IMAGE:$TAG" -t "$IMAGE:$GITHUB_SHA" \
-            "$IMAGE:$GITHUB_SHA-amd64" "$IMAGE:$GITHUB_SHA-arm64"
-          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" \
-            --format '{{json .Manifest.Digest}}' | tr -d '"')
-          echo "Pin this: \`$IMAGE@$digest\`" >>"$GITHUB_STEP_SUMMARY"
+          for name in hangar-bay-base hangar-bay; do
+            image=$REGISTRY/$name
+            docker buildx imagetools create \
+              -t "$image:$TAG" -t "$image:$GITHUB_SHA" \
+              "$image:$GITHUB_SHA-amd64" "$image:$GITHUB_SHA-arm64"
+            digest=$(docker buildx imagetools inspect "$image:$TAG" \
+              --format '{{json .Manifest.Digest}}' | tr -d '"')
+            echo "Pin this: \`$image@$digest\`" >>"$GITHUB_STEP_SUMMARY"
+          done
           echo "digest=$digest" >>"$GITHUB_OUTPUT"
 
   # A release's binaries carry its image's digest, so the image they run

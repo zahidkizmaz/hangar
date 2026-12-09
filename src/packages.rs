@@ -4,10 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::bay::{PROFILE, PROXY_ENV_FILE, ROOT, VM_CACHE, VM_STATE};
+use crate::bay::{PILOT, PROFILE, PROXY_ENV_FILE, VM_CACHE, VM_STATE};
 use crate::error::{Context, Result};
-use crate::json;
 use crate::sandbox::Sandbox;
+use crate::{guest, json};
 use log::{info, warn};
 
 fn tracked_path() -> String {
@@ -16,12 +16,15 @@ fn tracked_path() -> String {
 
 const READ_TRACKED: &str = r#"cat "$1" 2>/dev/null || echo '{}'"#;
 const SAVE_TRACKED: &str = r#"mkdir -p "${1%/*}" && cat >"$1""#;
-const NIX: &str = "/run/current-system/sw/bin/nix";
-const LIST: &str = r#"[ -e "$1" ] || { echo '{"elements":{}}'; exit; }
-exec /run/current-system/sw/bin/nix profile list --json --profile "$1""#;
 
-const FILL_CACHE: &str = r#"exec /run/current-system/sw/bin/nix copy --to "$1" \
-  "$(readlink -f "$2")""#;
+/// Single-user nix, pilot's: from the image, never from `packages`.
+const NIX_PATH: &str = "export PATH=/opt/hangar/bin:/nix/var/nix/profiles/default/bin:/bin:/usr/bin\n";
+const LIST: &str = r#"[ -e "$1" ] || { echo '{"elements":{}}'; exit; }
+exec nix profile list --json --profile "$1""#;
+const REMOVE: &str = r#"profile=$1
+shift
+exec nix profile remove --profile "$profile" "$@""#;
+const FILL_CACHE: &str = r#"exec nix copy --to "$1" "$(readlink -f "$2")""#;
 
 type Tracked = BTreeMap<String, String>;
 
@@ -46,15 +49,16 @@ pub(crate) fn reconcile(
 ) -> Result<Vec<String>> {
     let vm = Vm { sandbox, name: vm };
     let record = tracked_path();
-    let read = ["/bin/sh", "-c", READ_TRACKED, "hangar-packages", &record];
-    let tracked: Tracked = json::from_str(&exec(vm, &read)?)
+    let read = guest::root_command(READ_TRACKED, "hangar-packages", &[&record]);
+    let tracked = guest::exec_root(vm.sandbox, vm.name, &read, None)?;
+    let tracked: Tracked = json::from_str(&String::from_utf8_lossy(&tracked))
         .context(format!("{}:{record}", vm.name))?;
     let plan = plan(desired, &tracked, &profile(vm)?);
     if !plan.remove.is_empty() {
         info!("removing {}", plan.remove.join(" "));
-        let mut remove = vec![NIX, "profile", "remove", "--profile", PROFILE];
+        let mut remove = vec![PROFILE];
         remove.extend(plan.remove.iter().map(String::as_str));
-        exec(vm, &remove)?;
+        nix(vm, REMOVE, "hangar-remove", &remove)?;
     }
     let removed = plan.remove.iter().map(|element| format!("-{element}"));
     let removed: Vec<String> = removed.collect();
@@ -73,8 +77,7 @@ pub(crate) fn reconcile(
 fn fill_cache(vm: Vm) {
     info!("filling the package cache");
     let dest = format!("file://{VM_CACHE}/nix?compression=zstd");
-    let fill = ["/bin/sh", "-c", FILL_CACHE, "hangar-cache", &dest, PROFILE];
-    if let Err(error) = exec(vm, &fill) {
+    if let Err(error) = nix(vm, FILL_CACHE, "hangar-cache", &[&dest, PROFILE]) {
         warn!("couldn't fill the package cache: {error}");
     }
 }
@@ -100,8 +103,9 @@ fn apply(
 fn install(vm: Vm, installable: &str, cache: bool) -> Result<Option<String>> {
     info!("installing {installable}");
     let before = profile(vm)?;
-    let command = install_command(installable, cache);
-    exec(vm, &command.iter().map(String::as_str).collect::<Vec<_>>())
+    let args = install_args(installable, cache);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    nix(vm, &install_script(), "hangar-install", &args)
         .context(format!("installing {installable}"))?;
     Ok(profile(vm)?.difference(&before).next().cloned())
 }
@@ -109,16 +113,10 @@ fn install(vm: Vm, installable: &str, cache: bool) -> Result<Option<String>> {
 fn save(vm: Vm, tracked: &Tracked) -> Result<()> {
     let stored = json::stringify(tracked);
     let record = tracked_path();
-    let save = [
-        "/bin/sh",
-        "-c",
-        SAVE_TRACKED,
-        "hangar-packages-save",
-        &record,
-    ];
-    vm.sandbox
-        .exec(vm.name, Some(ROOT), &save, Some(stored.as_bytes()))?;
-    Ok(())
+    let save =
+        guest::root_command(SAVE_TRACKED, "hangar-packages-save", &[&record]);
+    guest::exec_root(vm.sandbox, vm.name, &save, Some(stored.as_bytes()))
+        .map(drop)
 }
 
 fn plan(
@@ -157,42 +155,44 @@ struct Profile {
 }
 
 fn profile(vm: Vm) -> Result<BTreeSet<String>> {
-    let list = exec(vm, &["/bin/sh", "-c", LIST, "hangar-profile", PROFILE])?;
+    let list = nix(vm, LIST, "hangar-profile", &[PROFILE])?;
     let profile: Profile = json::from_str(&list).context("nix profile list")?;
     Ok(profile.elements.into_keys().collect())
 }
 
-/// Root takes only the proxy env, never a login shell's: pilot can sway
-/// what a login shell finds. Unfree is allowed only here: listing a
+/// The proxy env only, never a login shell's, so a bay's own profile can't
+/// change what gets installed. Unfree is allowed only here: listing a
 /// package in `packages` is the user accepting its license.
-fn install_command(installable: &str, cache: bool) -> Vec<String> {
-    let script = format!(
+fn install_script() -> String {
+    format!(
         "set -a && . {PROXY_ENV_FILE} && set +a && NIXPKGS_ALLOW_UNFREE=1 \
-         exec {NIX} profile add --impure --profile \"$@\""
-    );
-    let mut command: Vec<String> = vec![
-        "/bin/sh".into(),
-        "-c".into(),
-        script,
-        "hangar-install".into(),
-    ];
-    command.push(PROFILE.into());
-    if cache {
-        command.push("--extra-substituters".into());
-        command.push(format!("file://{VM_CACHE}/nix?priority=10"));
-    }
-    command.push(installable.into());
-    command
+         exec nix profile add --impure --profile \"$@\""
+    )
 }
 
-fn exec(vm: Vm, command: &[&str]) -> Result<String> {
-    let stdout = vm.sandbox.exec(vm.name, Some(ROOT), command, None)?;
+fn install_args(installable: &str, cache: bool) -> Vec<String> {
+    let mut args = vec![PROFILE.to_string()];
+    if cache {
+        args.push("--extra-substituters".into());
+        args.push(format!("file://{VM_CACHE}/nix?priority=10"));
+    }
+    args.push(installable.into());
+    args
+}
+
+fn nix(vm: Vm, script: &str, name: &str, args: &[&str]) -> Result<String> {
+    let script = format!("{NIX_PATH}{script}");
+    let mut command = vec!["sh", "-c", &script, name];
+    command.extend(args);
+    let stdout = vm.sandbox.exec(vm.name, Some(PILOT), &command, None)?;
     Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FILL_CACHE, Plan, Tracked, apply, install_command, plan};
+    use super::{
+        FILL_CACHE, Plan, Tracked, apply, install_args, install_script, plan,
+    };
     use crate::error::Error;
     use std::collections::BTreeSet;
 
@@ -242,32 +242,22 @@ mod tests {
     }
 
     #[test]
-    fn install_takes_only_the_proxy_env_and_absolute_tools() {
-        let command = install_command("llm#claude-code", false);
+    fn install_takes_only_the_proxy_env() {
         assert_eq!(
-            command[..2],
-            ["/bin/sh", "-c"],
-            "never a login shell: root mustn't source what pilot can sway"
-        );
-        assert_eq!(
-            command[2],
+            install_script(),
             "set -a && . /etc/hangar/proxy.env && set +a && \
-             NIXPKGS_ALLOW_UNFREE=1 exec /run/current-system/sw/bin/nix \
-             profile add --impure --profile \"$@\""
+             NIXPKGS_ALLOW_UNFREE=1 exec nix profile add --impure --profile \
+             \"$@\""
         );
         assert_eq!(
-            command[3..],
-            [
-                "hangar-install",
-                "/nix/var/nix/profiles/hangar",
-                "llm#claude-code"
-            ]
+            install_args("llm#claude-code", false),
+            ["/nix/var/nix/profiles/hangar", "llm#claude-code"]
         );
     }
 
     #[test]
     fn with_the_cache_installs_try_it_first_and_still_need_signatures() {
-        let command = install_command("llm#codex", true);
+        let command = install_args("llm#codex", true);
         let at = command
             .iter()
             .position(|arg| arg == "--extra-substituters")

@@ -96,7 +96,8 @@ either way. `HANGAR_LOG=debug` raises its level.
   ```
 
   Then set the bay's `image = "hangar-bay:dev"` and run `hangar up NAME`,
-  which recreates the bay with it.
+  which recreates the bay with it. The base image is a plain archive:
+  `nix build .#bay-base-image && msb load --tag hangar-bay-base:dev <result`.
 
 What any image must contain is in
-[The bay image](configuration.md#the-bay-image).
+[Custom images](configuration.md#custom-images).

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::BaySettings;
 use crate::error::{Context, Error, Result, bail};
+use crate::guest::{DOCKERD, DOCKERD_RUN, FEATURES_LABEL, Features};
 use crate::hangar::Hangar;
 use crate::lifecycle::{self, Outcome, Plan, disk_changed};
 use crate::mounts::{self, Resolved, Roots};
@@ -22,7 +23,7 @@ use crate::sandbox::{
 use crate::secret::Secret;
 use crate::state::{BayDir, fnv, write_private};
 use crate::vm_record::VmRecord;
-use crate::{files, packages, process};
+use crate::{files, guest, packages, process};
 use log::{info, warn};
 
 pub(crate) struct Bay<'a> {
@@ -44,7 +45,6 @@ pub(crate) const VM_HOME: &str = "/home/pilot";
 pub(crate) const PILOT: &str = "pilot";
 const PILOT_ID: u32 = 1000;
 pub(crate) const ROOT: &str = "root";
-const INIT: &str = "/sbin/init";
 const PILOT_DATA: &str = "/var/lib/pilot";
 /// hangar's own records inside the VM, on its own disk next to `/nix`:
 /// never in the home, which `home` keeps across new VMs.
@@ -97,6 +97,7 @@ pub(crate) fn down(hangar: &Hangar, bay: &Bay) -> Result<Outcome> {
 
 fn reconcile(hangar: &Hangar, bay: &Bay) -> Result<Outcome> {
     let sandbox = hangar.sandbox.as_ref();
+    let features = step(bay, "image", || features(hangar, bay))?;
     let egress = step(bay, "egress", || egress(hangar, bay).resolved())?;
     let (vm, mut changes) =
         match step(bay, "vm", || ensure_vm(hangar, bay, &egress))? {
@@ -104,8 +105,9 @@ fn reconcile(hangar: &Hangar, bay: &Bay) -> Result<Outcome> {
             vm => (vm, Vec::new()),
         };
     step(bay, "boot", || {
-        wait_booted(sandbox, bay, WAIT_TIMEOUT, WAIT_PAUSE)
+        guest::wait_ready(sandbox, &bay.vm, WAIT_TIMEOUT, WAIT_PAUSE)
     })?;
+    step(bay, "prepare", || guest::prepare(sandbox, &bay.vm))?;
     step(bay, "proxy env", || {
         let proxy = hangar.proxy_of(bay.settings);
         if let Some((name, proxy)) = proxy {
@@ -116,12 +118,17 @@ fn reconcile(hangar: &Hangar, bay: &Bay) -> Result<Outcome> {
         let env = proxy_env(proxy.map(|(_, proxy)| proxy.kind()), &access);
         let ca = access.ca_pem.as_deref().unwrap_or_default();
         changes.extend(apply_proxy(hangar, bay, &env, ca)?.map(String::from));
-        wait_for_docker(sandbox, bay, WAIT_TIMEOUT, WAIT_PAUSE)
+        Ok(())
     })?;
-    let added = step(bay, "packages", || {
-        packages::reconcile(sandbox, &bay.vm, &bay.settings.packages, true)
-    })?;
-    changes.extend(listed("packages", &added));
+    if features.docker {
+        step(bay, "docker", || start_docker(hangar, bay))?;
+    }
+    if features.packages {
+        let added = step(bay, "packages", || {
+            packages::reconcile(sandbox, &bay.vm, &bay.settings.packages, true)
+        })?;
+        changes.extend(listed("packages", &added));
+    }
     let copied = step(bay, "copies", || files::copy_declared(hangar, bay))?;
     let copied: Vec<String> = copied
         .copied
@@ -177,6 +184,40 @@ fn check_login(name: &str, proxy: &dyn Proxy, bay: &str) -> Result<()> {
         format!("proxy {name} refused the login of bay {bay}: {why}"),
         format!("run '{command}'"),
     ))
+}
+
+/// What the bay's image can do, checked against what the bay needs before
+/// anything is created.
+pub(crate) fn features(hangar: &Hangar, bay: &Bay) -> Result<Features> {
+    let image = bay.settings.image_ref();
+    let features = image_features(hangar, bay, &image)?;
+    let settings = bay.settings;
+    if !features.packages && !settings.packages.is_empty() {
+        return Err(Error::with_hint(
+            format!(
+                "{image} can't install packages (needed by: {})",
+                settings.package_sources.join(", ")
+            ),
+            "use hangar's bay image, put the tools in your image and drop \
+             them from apps/packages, or set \"imageFeatures\" if the image \
+             has nix",
+        ));
+    }
+    Ok(features)
+}
+
+fn image_features(hangar: &Hangar, bay: &Bay, image: &str) -> Result<Features> {
+    if let Some(features) = bay.settings.image_features {
+        return Ok(features);
+    }
+    ensure_image(hangar, bay, image)?;
+    let labels = hangar.sandbox.image_labels(image)?;
+    labels
+        .get(FEATURES_LABEL)
+        .map_or(Ok(Features::default()), |label| {
+            Features::parse(label)
+                .context(format!("{image}: label {FEATURES_LABEL}"))
+        })
 }
 
 fn egress(hangar: &Hangar, bay: &Bay) -> Egress {
@@ -288,14 +329,13 @@ fn create(
     ensure_image(hangar, bay, &image)?;
     let volume = data_volume(bay.name);
     hangar.sandbox.ensure_volume(&volume, &settings.disk)?;
-    // The cache is root's, which installs the packages; the rest pilot's.
     let mounts: Vec<Mount> = resolved
         .iter()
         .map(|mount| Mount {
             host: &mount.host,
             guest: &mount.vm,
             mode: MountMode::writable(mount.writable),
-            owner: (mount.vm != VM_CACHE).then_some((PILOT_ID, PILOT_ID)),
+            owner: Some((PILOT_ID, PILOT_ID)),
             file: mount.file,
         })
         .collect();
@@ -316,7 +356,7 @@ fn create(
             guest: PILOT_DATA,
             size: &settings.disk,
         }],
-        init: Some(INIT),
+        tmpfs: &["/run"],
         egress: egress.clone(),
         publish: &publish,
         mounts: &mounts,
@@ -335,69 +375,33 @@ pub(crate) fn remove_if_present(path: &Path) -> Result<()> {
     }
 }
 
-const BOOTED: &str = "/run/current-system/sw/bin/systemctl is-system-running --wait \
-     2>/dev/null || :";
 const WAIT_PAUSE: Duration = Duration::from_millis(500);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Probe {
-    Done,
-    Pending(String),
-    Failed(String),
-}
-
+/// Retries `probe` until it succeeds or `timeout` passes; the error is its
+/// last reason.
 pub(crate) fn wait(
     timeout: Duration,
     pause: Duration,
-    mut probe: impl FnMut() -> Probe,
-) -> Probe {
+    mut probe: impl FnMut() -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
     let deadline = Instant::now() + timeout;
     loop {
         match probe() {
-            Probe::Pending(_) if Instant::now() < deadline => {
-                thread::sleep(pause);
-            }
+            Err(_) if Instant::now() < deadline => thread::sleep(pause),
             last => return last,
         }
     }
 }
 
-fn boot_state(output: Result<Vec<u8>>) -> Probe {
-    match output {
-        Err(error) => Probe::Pending(error.to_string()),
-        Ok(output) => match String::from_utf8_lossy(&output).trim() {
-            "running" | "degraded" => Probe::Done,
-            other @ ("maintenance" | "stopping") => {
-                Probe::Failed(format!("systemd is {other:?}"))
-            }
-            other => Probe::Pending(format!("systemd is {other:?}")),
-        },
-    }
-}
+const DOCKER_READY: &str = "PATH=/opt/hangar/bin:$PATH \
+DOCKER_HOST=unix:///run/user/1000/docker.sock exec docker info >/dev/null";
 
-fn wait_booted(
-    sandbox: &dyn Sandbox,
-    bay: &Bay,
-    timeout: Duration,
-    pause: Duration,
-) -> Result<()> {
-    let booted = ["/bin/sh", "-c", BOOTED, "hangar-booted"];
-    let exec = || sandbox.exec(&bay.vm, Some(ROOT), &booted, None);
-    match wait(timeout, pause, || boot_state(exec())) {
-        Probe::Done => Ok(()),
-        Probe::Failed(state) => {
-            bail!("{} can't finish booting: {state}", bay.vm)
-        }
-        Probe::Pending(state) => {
-            bail!("{} did not finish booting: {state}", bay.vm)
-        }
-    }
+/// dockerd is a run like an app's, so a new proxy login or CA restarts it.
+fn start_docker(hangar: &Hangar, bay: &Bay) -> Result<()> {
+    launch(hangar, bay, DOCKERD_RUN, DOCKERD)?;
+    wait_for_docker(hangar.sandbox.as_ref(), bay, WAIT_TIMEOUT, WAIT_PAUSE)
 }
-
-const DOCKER_READY: &str = r#"jobs=$(systemctl list-jobs --no-legend hangar-proxy-env.service)
-[ -z "$jobs" ] || { echo "restarting the daemons: $jobs" >&2; exit 1; }
-DOCKER_HOST=unix:///run/user/1000/docker.sock exec docker info >/dev/null"#;
 
 fn wait_for_docker(
     sandbox: &dyn Sandbox,
@@ -407,20 +411,15 @@ fn wait_for_docker(
 ) -> Result<()> {
     let ready = ["sh", "-c", DOCKER_READY, "hangar-docker"];
     let probe = || match sandbox.exec(&bay.vm, Some(PILOT), &ready, None) {
-        Ok(_) => Probe::Done,
-        Err(error) => Probe::Pending(error.to_string()),
+        Ok(_) => Ok(()),
+        Err(error) => Err(error.to_string()),
     };
-    match wait(timeout, pause, probe) {
-        Probe::Done => Ok(()),
-        Probe::Pending(state) | Probe::Failed(state) => Err(Error::with_hint(
+    wait(timeout, pause, probe).map_err(|state| {
+        Error::with_hint(
             format!("dockerd in {} did not start: {state}", bay.vm),
-            format!(
-                "in 'hangar exec {}', run 'systemctl --user reset-failed \
-                 docker && systemctl --user restart docker'",
-                bay.name
-            ),
-        )),
-    }
+            format!("see 'hangar logs {} {DOCKERD_RUN}'", bay.name),
+        )
+    })
 }
 
 const ENV_FILE: &str = "/etc/hangar/bay.env";
@@ -455,7 +454,7 @@ const CA_BUNDLE: VmFile = VmFile {
     path: "/var/lib/hangar/ca-bundle.crt",
     owner: "root:root",
     mode: "0644",
-    fill: "cat /etc/hangar/system-ca.crt -",
+    fill: guest::CA_FILL,
 };
 
 /// Replaced whole, so nothing reads half a file, and only when it changed:
@@ -476,11 +475,12 @@ fn replace(
     file: &VmFile,
     stdin: Option<&[u8]>,
 ) -> Result<bool> {
-    let script = replace_script(file.fill);
-    let command = [
-        "/bin/sh", "-c", &script, file.name, file.path, file.owner, file.mode,
-    ];
-    let output = sandbox.exec(vm, Some(ROOT), &command, stdin)?;
+    let command = guest::root_command(
+        &replace_script(file.fill),
+        file.name,
+        &[file.path, file.owner, file.mode],
+    );
+    let output = guest::exec_root(sandbox, vm, &command, stdin)?;
     Ok(String::from_utf8_lossy(&output)
         .trim_end()
         .ends_with("changed"))
@@ -549,36 +549,6 @@ fn render_env(env: &BTreeMap<String, String>) -> String {
         .collect()
 }
 
-/// A sandbox exec is no login: nothing points pilot's `systemctl --user` at
-/// its user manager.
-const USER_MANAGER: &str = "export XDG_RUNTIME_DIR=/run/user/1000\n";
-
-/// Starts the unit `$1` unless it runs with the description `$3` plus the
-/// checksum of the proxy env and CA bundle (`$4`, `$5`), restarting it
-/// otherwise; prints `running`, `started` or `restarted`. The checksum is
-/// taken in the guest so nothing derived from the login reaches the host.
-/// `--collect` unloads the unit once it exits, failed or not, so its name
-/// is free again. The login shell brings the proxy env, `bay.env` and the
-/// profile.
-const START_RUN: &str = r#"wanted="$3 $(cat "$4" "$5" | cksum)"
-case $(systemctl --user is-active "$1") in
-active | activating)
-  [ "$(systemctl --user show -P Description "$1")" = "$wanted" ] &&
-    exec echo running
-  systemctl --user stop "$1" && again=re ;;
-esac
-systemd-run --user --quiet --collect --unit="$1" --description="$wanted" \
-  --property=TimeoutStopSec=10s /bin/sh -lc "$2" && echo "${again}started""#;
-
-const LIST_RUNS: &str =
-    "systemctl --user list-units 'hangar-run-*' --plain --no-legend";
-const STOP_RUN: &str = r#"systemctl --user stop "$1""#;
-const RUN_PREFIX: &str = "hangar-run-";
-
-pub(crate) fn run_unit(name: &str) -> String {
-    format!("{RUN_PREFIX}{name}.service")
-}
-
 const SETUP_CHECK: &str =
     r#"if sh -lc "$1" >/dev/null 2>&1; then echo done; else echo needed; fi"#;
 
@@ -625,6 +595,7 @@ fn sync_apps(
     bay: &Bay,
     needing_setup: &[String],
 ) -> Result<Vec<String>> {
+    let sandbox = hangar.sandbox.as_ref();
     let mut changes = Vec::new();
     for (name, command) in &bay.settings.run {
         if needing_setup.contains(name) {
@@ -635,52 +606,26 @@ fn sync_apps(
             changes.push(format!("{done} {name}"));
         }
     }
-    for name in unlisted_runs(hangar, bay)? {
-        user_units(
-            hangar,
-            bay,
-            STOP_RUN,
-            &["hangar-run-stop", &run_unit(&name)],
-        )?;
-        changes.push(format!("stopped {name}"));
+    for (name, _) in guest::run_states(sandbox, &bay.vm)? {
+        if name != DOCKERD_RUN && !bay.settings.run.contains_key(&name) {
+            guest::stop_run(sandbox, &bay.vm, &name)?;
+            changes.push(format!("stopped {name}"));
+        }
     }
     Ok(changes)
-}
-
-fn unlisted_runs(hangar: &Hangar, bay: &Bay) -> Result<Vec<String>> {
-    Ok(listed_runs(hangar, bay)?
-        .into_iter()
-        .map(|(name, _)| name)
-        .filter(|name| !bay.settings.run.contains_key(name))
-        .collect())
 }
 
 pub(crate) fn active_runs(
     hangar: &Hangar,
     bay: &Bay,
 ) -> Result<HashSet<String>> {
-    Ok(listed_runs(hangar, bay)?
+    Ok(guest::run_states(hangar.sandbox.as_ref(), &bay.vm)?
         .into_iter()
-        .filter(|(_, active)| active == "active")
-        .map(|(name, _)| name)
+        .filter_map(|(name, active)| active.then_some(name))
         .collect())
 }
 
-fn listed_runs(hangar: &Hangar, bay: &Bay) -> Result<Vec<(String, String)>> {
-    let units = user_units(hangar, bay, LIST_RUNS, &["hangar-runs"])?;
-    Ok(units
-        .lines()
-        .filter_map(|line| {
-            let mut columns = line.split_whitespace();
-            let unit = columns.next()?;
-            let name =
-                unit.strip_prefix(RUN_PREFIX)?.strip_suffix(".service")?;
-            Some((name.to_string(), columns.nth(1)?.to_string()))
-        })
-        .collect())
-}
-
-fn description(bay: &Bay, name: &str, command: &str) -> String {
+fn marker(bay: &Bay, name: &str, command: &str) -> String {
     let env = render_env(&bay.settings.env);
     let copies = files::record_text(bay);
     let inputs = [command, &env, &copies].join("\0");
@@ -693,30 +638,18 @@ fn launch(
     name: &str,
     command: &str,
 ) -> Result<String> {
-    let unit = run_unit(name);
-    let description = description(bay, name, command);
-    let args = [
-        "hangar-run",
-        &unit,
+    let run = guest::Run {
+        name,
         command,
-        &description,
+        marker: &marker(bay, name, command),
+    };
+    guest::start_run(
+        hangar.sandbox.as_ref(),
+        &bay.vm,
+        &run,
         PROXY_ENV_FILE,
         CA_BUNDLE.path,
-    ];
-    user_units(hangar, bay, START_RUN, &args)
-}
-
-fn user_units(
-    hangar: &Hangar,
-    bay: &Bay,
-    script: &str,
-    args: &[&str],
-) -> Result<String> {
-    let script = format!("{USER_MANAGER}{script}");
-    let mut command = vec!["sh", "-c", &script];
-    command.extend(args);
-    let output = hangar.sandbox.exec(&bay.vm, Some(PILOT), &command, None)?;
-    Ok(String::from_utf8_lossy(&output).trim().to_string())
+    )
 }
 
 fn ensure_image(hangar: &Hangar, bay: &Bay, image: &str) -> Result<()> {
@@ -740,11 +673,10 @@ fn ensure_image(hangar: &Hangar, bay: &Bay, image: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Probe, START_RUN, WAIT_TIMEOUT, boot_state, check_setup, down,
-        ensure_image, proxy_env, replace_script, sync_apps, up, wait_booted,
-        wait_for_docker, write_env,
+        WAIT_TIMEOUT, check_setup, down, ensure_image, features, proxy_env,
+        replace_script, sync_apps, up, wait_for_docker, write_env,
     };
-    use crate::error::Error;
+    use crate::guest::{FEATURES_LABEL, Features};
     use crate::lifecycle::Outcome;
     use crate::proxy::Access;
     use crate::sandbox::fake::FakeSandbox;
@@ -763,7 +695,7 @@ mod tests {
         "login": "agent:pw-1"}},
         "bays": [{"name": "work", "proxy": "vault", "apps": ["paperclip"]}]}"#;
     const WORK_DIRECT: &str = r#"{"bays": [{"name": "work", "proxy": null}]}"#;
-    const LAUNCH: &str = " hangar-run hangar-run-paperclip";
+    const LAUNCH: &str = " hangar-run /run/hangar/runs paperclip";
 
     fn fake(vms: &[(&str, BoxState)]) -> Rc<FakeSandbox> {
         Rc::new(FakeSandbox::with(vms))
@@ -803,11 +735,6 @@ mod tests {
 
     fn position(changes: &[String], call: &str) -> usize {
         changes.iter().position(|c| c == call).unwrap()
-    }
-
-    fn never_starts_a_unit(sandbox: &FakeSandbox) {
-        let changes = sandbox.changes();
-        assert!(!changes.iter().any(|c| c.contains("systemctl start")));
     }
 
     #[test]
@@ -992,7 +919,6 @@ mod tests {
         );
         assert!(stdin_of(&sandbox, "hangar-proxy-env").contains("pw-2"));
         assert!(!stdin_of(&sandbox, LAUNCH).contains("pw-2"));
-        never_starts_a_unit(&sandbox);
         assert!(sandbox.changes().iter().all(|call| !call.contains("pw-2")));
     }
 
@@ -1025,19 +951,15 @@ mod tests {
         assert_ne!(rotated, env);
         let hash = crate::proxy::ca::sha256_hex(pem.as_bytes());
         assert!(rotated.contains(&format!("# ca {hash}\n")), "{rotated}");
-        never_starts_a_unit(&sandbox);
     }
 
     #[test]
-    fn removed_app_unit_is_stopped() {
+    fn a_removed_app_run_is_stopped() {
         let state = scratch_dir("bay-up-stray");
         let sandbox = settled();
         assert_eq!(up_with(WORK_DIRECT, &state, &sandbox), "Created");
         forget(&sandbox);
-        sandbox.reply(
-            "hangar-runs",
-            "hangar-run-old.service loaded active running hangar run old 1\n",
-        );
+        sandbox.reply("hangar-runs", "old active\n");
         assert_eq!(
             up_with(WORK_DIRECT, &state, &sandbox),
             r#"Updated(["stopped old"])"#
@@ -1046,7 +968,7 @@ mod tests {
             sandbox
                 .changes()
                 .iter()
-                .any(|c| c.ends_with("hangar-run-stop hangar-run-old.service"))
+                .any(|c| c.ends_with("hangar-run-stop /run/hangar/runs old"))
         );
     }
 
@@ -1090,83 +1012,106 @@ mod tests {
     }
 
     #[test]
-    fn a_bay_is_booted_once_systemd_runs_even_degraded() {
-        let said = |text: &str| boot_state(Ok(text.as_bytes().to_vec()));
-        assert_eq!(said("running\n"), Probe::Done);
-        assert_eq!(
-            said("stopping\n"),
-            Probe::Failed(r#"systemd is "stopping""#.into())
+    fn config_image_features_override_the_label() {
+        let state = scratch_dir("bay-features-override");
+        let sandbox = settled();
+        sandbox.set_labels("*", &[(FEATURES_LABEL, "docker")]);
+        let config = WORK_DIRECT.replace(
+            r#""proxy": null"#,
+            r#""proxy": null, "imageFeatures": ["packages"]"#,
         );
-        assert_eq!(said("degraded\n"), Probe::Done);
-        assert_eq!(
-            said("offline\n"),
-            Probe::Pending(r#"systemd is "offline""#.into())
-        );
-        let unknown_root = Error::new("failed to resolve guest uid 0");
-        assert_eq!(
-            boot_state(Err(unknown_root)),
-            Probe::Pending("failed to resolve guest uid 0".into())
-        );
+        let hangar = hangar_with(&config, &state, sandbox.clone());
+        let bay = hangar.bay("work").unwrap();
+        let packages_only = Features {
+            packages: true,
+            docker: false,
+        };
+        assert_eq!(features(&hangar, &bay).unwrap(), packages_only);
+        let hangar = hangar_with(WORK_DIRECT, &state, sandbox);
+        let bay = hangar.bay("work").unwrap();
+        assert!(features(&hangar, &bay).unwrap().docker);
     }
 
     #[test]
-    fn a_bay_that_never_finishes_booting_fails_with_its_last_state() {
-        let sandbox = fake(&[(BAY_VM, BoxState::Running)]);
-        sandbox.reply("hangar-booted", "starting\n");
-        let state = scratch_dir("bay-booting");
-        let hangar = hangar_with(DIRECT, &state, sandbox.clone());
-        let bay = hangar.bay("default").unwrap();
-        let error =
-            wait_booted(sandbox.as_ref(), &bay, Duration::ZERO, Duration::ZERO)
-                .unwrap_err()
-                .to_string();
+    fn a_bay_needing_packages_on_an_image_without_them_fails_before_create() {
+        let state = scratch_dir("bay-features-refused");
+        let sandbox = settled();
+        sandbox.set_labels("*", &[]);
+        let config = r#"{"bays": [{"name": "work", "proxy": null,
+            "image": "alpine-agents:1", "apps": ["claude-code"]}]}"#;
+        let hangar = hangar_with(config, &state, sandbox.clone());
+        let Outcome::Failed(error) = up(&hangar, &hangar.bay("work").unwrap())
+        else {
+            panic!("expected a failure");
+        };
         assert_eq!(
-            error,
-            "hangar-bay-default did not finish booting: systemd is \
-             \"starting\""
+            error.message(),
+            "bay work: image: alpine-agents:1 can't install packages \
+             (needed by: claude-code)"
         );
-        assert_eq!(sandbox.changes().len(), 1);
-    }
-
-    #[test]
-    fn a_booting_bay_is_retried_until_systemd_runs() {
-        let sandbox = fake(&[(BAY_VM, BoxState::Running)]);
-        sandbox.reply_once("hangar-booted", None);
-        sandbox.reply_once("hangar-booted", Some("offline\n"));
-        sandbox.reply_once("hangar-booted", Some("running\n"));
-        let state = scratch_dir("bay-boot-retry");
-        let hangar = hangar_with(DIRECT, &state, sandbox.clone());
-        let bay = hangar.bay("default").unwrap();
-        wait_booted(sandbox.as_ref(), &bay, WAIT_TIMEOUT, Duration::ZERO)
-            .unwrap();
-        assert_eq!(sandbox.changes().len(), 3);
-    }
-
-    #[test]
-    fn a_bay_that_is_shutting_down_or_in_maintenance_fails_at_once() {
-        for said in ["maintenance", "stopping"] {
-            let sandbox = fake(&[(BAY_VM, BoxState::Running)]);
-            sandbox.reply("hangar-booted", said);
-            let state = scratch_dir("bay-boot-fails");
-            let hangar = hangar_with(DIRECT, &state, sandbox.clone());
-            let bay = hangar.bay("default").unwrap();
-            let error = wait_booted(
-                sandbox.as_ref(),
-                &bay,
-                WAIT_TIMEOUT,
-                Duration::ZERO,
+        assert_eq!(
+            error.hint(),
+            Some(
+                "use hangar's bay image, put the tools in your image and \
+                 drop them from apps/packages, or set \"imageFeatures\" if \
+                 the image has nix"
             )
-            .unwrap_err()
-            .to_string();
-            assert_eq!(
-                error,
-                format!(
-                    "hangar-bay-default can't finish booting: systemd is \
-                     {said:?}"
-                )
-            );
-            assert_eq!(sandbox.changes().len(), 1);
+        );
+        assert!(sandbox.created.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_image_without_nix_gets_no_package_steps() {
+        let state = scratch_dir("bay-features-no-nix");
+        let sandbox = settled();
+        sandbox.set_labels("*", &[]);
+        assert_eq!(up_with(WORK_DIRECT, &state, &sandbox), "Created");
+        let changes = sandbox.changes();
+        assert!(!changes.iter().any(|c| c.contains("hangar-packages")));
+        assert!(!changes.iter().any(|c| c.contains("hangar-profile")));
+    }
+
+    #[test]
+    fn docker_starts_and_is_waited_for_only_with_the_feature() {
+        for (label, docker) in [("packages,docker", true), ("packages", false)]
+        {
+            let state = scratch_dir("bay-docker-feature");
+            let sandbox = settled();
+            sandbox.set_labels("*", &[(FEATURES_LABEL, label)]);
+            assert_eq!(up_with(WORK_DIRECT, &state, &sandbox), "Created");
+            let changes = sandbox.changes();
+            let dockerd = " hangar-run /run/hangar/runs dockerd exec \
+                           dockerd-rootless --data-root /var/lib/pilot/docker ";
+            assert_eq!(changes.iter().any(|c| c.contains(dockerd)), docker);
+            let probed = changes.iter().any(|c| c.contains("hangar-docker"));
+            assert_eq!(probed, docker);
         }
+    }
+
+    #[test]
+    fn the_docker_run_is_never_stopped_as_a_removed_app() {
+        let state = scratch_dir("bay-docker-kept");
+        let sandbox = settled();
+        sandbox.reply("hangar-runs", "dockerd active\n");
+        assert_eq!(up_with(WORK_DIRECT, &state, &sandbox), "Created");
+        assert!(
+            !sandbox
+                .changes()
+                .iter()
+                .any(|c| c.contains("hangar-run-stop"))
+        );
+    }
+
+    #[test]
+    fn the_alpine_example_runs_on_an_image_without_features() {
+        let config = include_str!("../examples/alpine-bay/hangar.json");
+        let state = scratch_dir("bay-alpine-example");
+        let sandbox = settled();
+        sandbox.set_labels("*", &[]);
+        let hangar = hangar_with(config, &state, sandbox.clone());
+        let bay = hangar.bay("alpine").unwrap();
+        assert_eq!(features(&hangar, &bay).unwrap(), Features::default());
+        assert_eq!(bay.settings.image.as_deref(), Some("alpine-agents:2"));
     }
 
     #[test]
@@ -1252,67 +1197,6 @@ mod tests {
         );
     }
 
-    const FAKE_SYSTEMCTL: &str = r#"#!/bin/sh
-d=$(dirname "$0")
-case "$2" in
-is-active) cat "$d/active" 2>/dev/null || echo inactive ;;
-show) cat "$d/description" ;;
-stop) echo inactive >"$d/active" ;;
-esac"#;
-    const FAKE_SYSTEMD_RUN: &str = r#"#!/bin/sh
-d=$(dirname "$0")
-for arg; do
-  case "$arg" in --description=*) echo "${arg#*=}" >"$d/description" ;; esac
-done
-echo active >"$d/active""#;
-
-    #[test]
-    fn a_run_restarts_in_the_guest_when_the_proxy_env_or_ca_change() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = scratch_dir("start-run");
-        for (name, script) in [
-            ("systemctl", FAKE_SYSTEMCTL),
-            ("systemd-run", FAKE_SYSTEMD_RUN),
-        ] {
-            let path = dir.join(name);
-            fs::write(&path, script).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
-                .unwrap();
-        }
-        let (env, ca) = (dir.join("proxy.env"), dir.join("ca.crt"));
-        fs::write(&env, "login-1").unwrap();
-        fs::write(&ca, "ca-1").unwrap();
-        let path =
-            format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
-        let launch = || {
-            let output = std::process::Command::new("/bin/sh")
-                .env("PATH", &path)
-                .args([
-                    "-c",
-                    START_RUN,
-                    "hangar-run",
-                    "u",
-                    "cmd",
-                    "hangar run x 1",
-                ])
-                .args([&env, &ca])
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{output:?}");
-            String::from_utf8(output.stdout).unwrap().trim().to_string()
-        };
-        assert_eq!(launch(), "started");
-        assert_eq!(launch(), "running");
-        fs::write(&env, "login-2").unwrap();
-        assert_eq!(launch(), "restarted");
-        assert_eq!(launch(), "running");
-        fs::write(&ca, "ca-2").unwrap();
-        assert_eq!(launch(), "restarted");
-        let description = fs::read_to_string(dir.join("description")).unwrap();
-        assert!(description.starts_with("hangar run x 1 "), "{description}");
-        assert!(!description.contains("login"), "{description}");
-    }
-
     #[test]
     fn docker_is_waited_for_until_it_answers() {
         let sandbox = fake(&[(BAY_VM, BoxState::Running)]);
@@ -1338,10 +1222,7 @@ echo active >"$d/active""#;
             "{error}"
         );
         assert!(
-            error.ends_with(
-                "in 'hangar exec default', run 'systemctl --user \
-                 reset-failed docker && systemctl --user restart docker'"
-            ),
+            error.ends_with("see 'hangar logs default dockerd'"),
             "{error}"
         );
     }
@@ -1376,7 +1257,7 @@ echo active >"$d/active""#;
             assert_eq!(changes.len(), expected.len());
             let expected: Vec<String> = expected
                 .iter()
-                .map(|name| format!("hangar-run-{name}.service {name} serve"))
+                .map(|name| format!("/run/hangar/runs {name} {name} serve"))
                 .collect();
             assert_eq!(started(&sandbox), expected);
         }
@@ -1393,8 +1274,9 @@ echo active >"$d/active""#;
         assert_eq!(
             sandbox.changes(),
             [format!(
-                "exec root@{BAY_VM} /bin/sh -c {script} hangar-env \
-                 /etc/hangar/bay.env root:root 0644"
+                "exec root@{BAY_VM} /bin/sh -c {}{script} hangar-env \
+                 /etc/hangar/bay.env root:root 0644",
+                crate::guest::ROOT_PATH
             )]
         );
     }

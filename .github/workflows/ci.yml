@@ -42,9 +42,9 @@ jobs:
           use-gha-cache: true
       - uses: DeterminateSystems/flake-checker-action@786422608c7bded2bbc9741ad9f91356842bf520 # v14
       - run: nix flake check --print-build-logs
-      # The bay's NixOS system; the image itself is published by image.yml.
+      # The bay images; image.yml publishes them.
       - if: runner.os == 'Linux'
-        run: nix build --print-build-logs .#bay-image
+        run: nix build --print-build-logs .#bay-base-image .#bay-image
       - run: nix develop --command prek run --all-files --show-diff-on-failure
       - run: nix develop --command cargo deny check
       # The floor is measured on macOS only.
