@@ -1,0 +1,7 @@
+{
+  "proxies": {
+    "vault": { "kind": "agent-vault", "run": "managed" }
+  },
+  "defaults": { "proxy": "vault" },
+  "bays": [{ "name": "alpine", "image": "alpine-agents:2" }]
+}

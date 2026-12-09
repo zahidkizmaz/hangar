@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 
 use crate::config::{Settings, defaults, resolve};
 use crate::error::Result;
+use crate::guest::FEATURES_LABEL;
 use crate::hangar::{Hangar, build_proxies};
 use crate::json;
 use crate::mounts::Roots;
@@ -142,6 +143,7 @@ pub(crate) fn settled() -> Rc<FakeSandbox> {
     sandbox.reply("hangar-packages /", "{}");
     sandbox.reply("hangar-profile", r#"{"elements":{}}"#);
     sandbox.reply("hangar-setup-check", "done");
+    sandbox.set_labels("*", &[(FEATURES_LABEL, "packages,docker")]);
     sandbox
 }
 

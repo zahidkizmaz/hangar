@@ -5,6 +5,7 @@ use crate::apps::{self, App};
 use crate::dirs::{self, Base};
 use crate::error::{Context, Error, Result, bail};
 use crate::files;
+use crate::guest::Features;
 use crate::mounts::{self, Mode, MountSpec};
 use crate::proxy::{self, Location};
 use crate::sandbox::PublishedPort;
@@ -23,7 +24,7 @@ pub(crate) const INITIAL_CONFIG: &str = r#"{
 
 const TOP_LEVEL: [&str; 5] = ["proxies", "defaults", "bays", "apps", "sandbox"];
 const DEFAULTS_KEYS: [&str; 1] = ["proxy"];
-const BAY_KEYS: [&str; 13] = [
+const BAY_KEYS: [&str; 14] = [
     "name",
     "proxy",
     "apps",
@@ -31,6 +32,7 @@ const BAY_KEYS: [&str; 13] = [
     "image",
     "imageRepository",
     "imageLoader",
+    "imageFeatures",
     "cpus",
     "memory",
     "disk",
@@ -69,10 +71,14 @@ pub(crate) struct BaySettings {
     pub(crate) image: Option<String>,
     pub(crate) image_repository: String,
     pub(crate) image_loader: Option<String>,
+    /// Overrides the image's `dev.hangar.features` label.
+    pub(crate) image_features: Option<Features>,
     pub(crate) cpus: u32,
     pub(crate) memory: String,
     pub(crate) disk: String,
     pub(crate) packages: Vec<String>,
+    /// The apps that brought `packages`, and `packages` for the bay's own.
+    pub(crate) package_sources: Vec<String>,
     pub(crate) env: BTreeMap<String, String>,
     pub(crate) run: BTreeMap<String, String>,
     pub(crate) mounts: BTreeMap<String, MountSpec>,
@@ -322,10 +328,12 @@ impl BaySettings {
             image: bay.optional_string("image")?,
             image_repository: bay.string("imageRepository")?,
             image_loader: bay.optional_string("imageLoader")?,
+            image_features: image_features(&bay)?,
             cpus: bay.number("cpus")?,
             memory: bay.string("memory")?,
             disk: bay.string("disk")?,
             packages: bay.strings("packages")?,
+            package_sources: Vec::new(),
             env: checked_vars(&bay, "env")?,
             run: BTreeMap::new(),
             mounts: bay_mounts(&bay)?,
@@ -333,6 +341,16 @@ impl BaySettings {
         mounts::check_targets(&settings.mounts)?;
         Ok(settings)
     }
+}
+
+fn image_features(bay: &Fields) -> Result<Option<Features>> {
+    if matches!(bay.map.get("imageFeatures"), None | Some(Json::Null)) {
+        return Ok(None);
+    }
+    let words = bay.strings("imageFeatures")?;
+    Features::from_words(words.iter().map(String::as_str))
+        .context(bay.at("imageFeatures"))
+        .map(Some)
 }
 
 fn valid_key(key: &str) -> bool {
@@ -842,6 +860,18 @@ mod tests {
             error(r#"{"bays": [{"name": "work"}]}"#),
             "bays.work: no proxy; set \"proxy\", defaults.proxy, or \
              \"proxy\": null for direct internet"
+        );
+    }
+
+    #[test]
+    fn image_features_name_only_known_features() {
+        assert_eq!(
+            error(
+                r#"{"bays": [{"name": "work", "proxy": null,
+                "imageFeatures": ["docker", "gpu"]}]}"#
+            ),
+            "bays.work.imageFeatures: unknown image feature \"gpu\": known \
+             are packages, docker"
         );
     }
 

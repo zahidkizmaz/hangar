@@ -7,6 +7,7 @@ mod config;
 mod dirs;
 mod error;
 mod files;
+mod guest;
 mod hangar;
 mod http;
 mod json;
@@ -146,7 +147,7 @@ enum OnHangar {
         )]
         args: Vec<String>,
     },
-    /// Show hangar's log, a bay's apps' journal or a proxy's log
+    /// Show hangar's log, a bay's apps' logs or a proxy's log
     Logs {
         /// A bay or proxy (default: hangar's own log)
         name: Option<String>,

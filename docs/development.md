@@ -81,8 +81,8 @@ hangar rm NAME --data --yes # for each bay and proxy
 ```
 
 Use bay and proxy names no real config uses: VM names are
-`hangar-bay-<name>` and `hangar-proxy-<name>`. A bay boots its systemd, so
-it needs the bay image, published or through `imageLoader`. Use test
+`hangar-bay-<name>` and `hangar-proxy-<name>`. A bay needs a bay image,
+published or through `imageLoader`. Use test
 tokens only; `rm NAME --data` deletes them from the keychain again.
 
 ## Logging

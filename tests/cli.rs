@@ -483,9 +483,15 @@ fn logs_show_the_hangar_log_a_bay_or_one_app() {
 
     run(&machine, &["up"]);
     let out = run(&machine, &["logs", "default"]);
-    assert!(out.contains("journalctl --user -u hangar-run-*"), "{out}");
+    assert!(
+        out.contains("tail -n 200 /var/lib/hangar/runs/*.log"),
+        "{out}"
+    );
     let out = run(&machine, &["logs", "default", "web"]);
-    assert!(out.contains("-u hangar-run-web.service"), "{out}");
+    assert!(
+        out.contains("tail -n 200 /var/lib/hangar/runs/web.log"),
+        "{out}"
+    );
     let error = failed(&machine.hangar(&["logs", "default", "nope"], &[]));
     assert!(error.contains("nope"), "{error}");
 }
@@ -570,7 +576,7 @@ fn ps_exits_3_on_event_and_logs_it() {
     run(&machine, &["up"]);
     assert!(run(&machine, &["ps", "-q"]).contains("running"));
 
-    fs::remove_file(machine.fake.join("hangar-run-web.service")).unwrap();
+    fs::remove_file(machine.fake.join("hangar-run-web")).unwrap();
     let output = machine.hangar(&["ps", "-q"], &[]);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     assert!(stdout(&output).contains("default  bay   running"));

@@ -113,7 +113,7 @@ namespace.
 | `ps [-w]` | lists bays, proxies and leftovers with their ports, and warns about anything wrong; `-w` adds images, apps and mounts |
 | `inspect NAME` | everything about one bay or proxy: network, ports, apps, mounts, tokens |
 | `exec BAY [CMD…]` | a login shell in the bay, or `CMD` |
-| `logs [NAME [APP]] [-f]` | hangar's log, a bay's app journal, or a managed proxy's log |
+| `logs [NAME [APP]] [-f]` | hangar's log, a bay's app logs, or a managed proxy's log |
 | `cp SRC DEST` | copies into or out of a running bay (`BAY:PATH` on one side) |
 | `setup BAY APP [--force]` | runs an app's one-time interactive setup |
 | `secret set PROXY [TOKEN]` | asks for a proxy's tokens and keeps them in the OS keychain |
@@ -134,8 +134,9 @@ namespace.
   after `exec BAY` goes to the command unchanged, `--help` included.
 - **`cp`** into a bay runs the same checks as a `copy` mount, but the copy
   isn't managed. Out of a bay, the destination must not exist yet.
-- **`logs`** without a name shows hangar's own log; with a bay, the
-  journal of its apps (the last 200 lines); with a managed proxy, its log.
+- **`logs`** without a name shows hangar's own log; with a bay, its
+  apps' logs (the last 200 lines; `dockerd` names Docker's); with a
+  managed proxy, its log.
   `-f` keeps following.
 
 `up`, `down`, `restart`, `rm`, `cp`, `secret set` and `setup` hold a lock
@@ -205,8 +206,7 @@ Never write the proxy URL (it carries the bay's login) into
 - An image pull hangs on macOS: `msb` is waiting on
   `docker-credential-osxkeychain` from `~/.docker/config.json`. Run hangar
   with `DOCKER_CONFIG` set to a folder whose `config.json` is `{}`.
-- `dockerd in hangar-bay-NAME did not start`: in `hangar exec NAME`, run
-  `systemctl --user reset-failed docker && systemctl --user restart
-  docker`; `systemctl --user status docker` says why it stopped.
+- `dockerd in hangar-bay-NAME did not start`: `hangar logs NAME dockerd`
+  says why; `hangar up NAME` starts it again.
 - A mount or copy is refused: the error names the path and the rule; see
   [Mounting folders](configuration.md#mounting-folders).

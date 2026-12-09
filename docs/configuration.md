@@ -33,6 +33,7 @@ them in this order.
 | `image` | the image released with this hangar, see [The bay image](#the-bay-image) |
 | `imageRepository` | `ghcr.io/zahidkizmaz/hangar-bay`: where that release image is |
 | `imageLoader` | none: a program streaming an image archive to load first (the Nix module's `imagePackage` sets it) |
+| `imageFeatures` | the image's `dev.hangar.features` label: `["packages", "docker"]` or part of it, see [Custom images](#custom-images) |
 | `cpus`, `memory`, `disk` | `4`, `"6G"`, `"40G"` (`disk` sizes the root disk and the data volume) |
 
 Bays and proxies share one namespace. A name is lowercase letters and
@@ -158,14 +159,15 @@ How a bay's apps merge with its own settings:
 | `packages` | flake installables, merged into the bay's |
 | `env` | plain variables, checked like a bay's `env` |
 | `setup` | `{command, check}`: a one-time interactive step. While `check` fails, `up` doesn't start the app and `ps` reports it; `hangar setup BAY APP` runs `command` with your terminal |
-| `run` | the long-running command, a systemd user unit in the bay |
+| `run` | the long-running command, run by `pilot` in the bay; `hangar logs BAY APP` shows its output |
 | `ports` | `[{name, vm, host?, purpose, http?}]`: `host` defaults to `vm` |
 
 App and port names are lowercase letters, digits and `-`.
 
 ## Packages
 
-The bay image ships no agent CLIs. A bay's `packages` lists flake
+The bay image ships no agent CLIs. On an image with nix (the default
+one), a bay's `packages` lists flake
 installables, and `up` installs them into hangar's own profile on the VM
 disk (`/nix/var/nix/profiles/hangar`, first on `PATH`). Removing an entry
 uninstalls it; packages you installed by hand are left alone. Listing an
@@ -265,17 +267,43 @@ the link's. Never copy a login such as `~/.claude/.credentials.json`.
 
 ## The bay image
 
-The image is a NixOS system (`nix/bay/configuration.nix`, packed by
-`nix/image.nix`) that each bay boots into, with generic tools only:
-docker, nix, direnv with nix-direnv, git, gh, uv and common CLI tools
-(ripgrep, fd, jq, yq, ast-grep, just, make, …). CI publishes it to
-`ghcr.io/zahidkizmaz/hangar-bay`.
+The default image, `ghcr.io/zahidkizmaz/hangar-bay` (`nix/bay/dev.nix`),
+has generic tools only: docker, nix, direnv with nix-direnv, git, gh, uv
+and common CLI tools (ripgrep, fd, jq, yq, ast-grep, just, make, …).
+They live in `/opt/hangar`, on `pilot`'s `PATH` only; `/bin` is busybox.
 
 By default a bay uses the image released with hangar's own version
 (`ghcr.io/zahidkizmaz/hangar-bay:v<version>`), so the CLI and the image
 always match. A release binary pins it by digest, so a re-pushed tag
 changes nothing; a build from source uses the tag. A fork sets
-`imageRepository`, or `image` to any ref (a digest pins it). Any image must be built from
-`nix/bay/configuration.nix`: hangar boots its systemd and runs apps as
-units of its user `pilot` (uid 1000). To build and load one locally, see
-[Local images](nix.md#local-images).
+`imageRepository`, or `image` to any ref (a digest pins it). To build
+and load one locally, see [Local images](nix.md#local-images).
+
+The base image, `ghcr.io/zahidkizmaz/hangar-bay-base`
+(`nix/bay/base.nix`), is the dev image's first layer: static busybox, CA
+certificates and nothing else. Use it, or build on it, when a bay needs
+no packages and no Docker.
+
+### Custom images
+
+Any image works as a bay if it has:
+
+- `/bin/sh` and the POSIX tools (`cat`, `grep`, `chmod`, `setsid`, …)
+  for root on `/bin:/sbin:/usr/bin:/usr/sbin`;
+- root in `/etc/passwd`; hangar adds `pilot` (uid 1000) when it's missing;
+- a CA bundle at `/etc/ssl/certs/ca-certificates.crt`,
+  `/etc/ssl/certs/ca-bundle.crt` or `/etc/pki/tls/certs/ca-bundle.crt`;
+- an `/etc/profile` that sources `/etc/profile.d/*.sh`.
+
+Alpine, Debian and Ubuntu images do. hangar boots the image without an
+init system and starts each app as `pilot` in a login shell. The label
+`dev.hangar.features` says what else the image can do, as a
+comma-separated list:
+
+- `packages`: single-user nix that `pilot` can run, so `packages` and
+  apps that need them work;
+- `docker`: rootless Docker (`dockerd-rootless`), which hangar starts.
+
+An image without the label has neither: `up` refuses a bay whose apps or
+`packages` need nix, before creating anything. Set `imageFeatures` on the
+bay when the image can't carry the label. See `examples/alpine-bay`.

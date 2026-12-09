@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config::{BaySettings, Fields, checked_vars, valid_app_name};
 use crate::error::{Context, Result, bail};
+use crate::guest::DOCKERD_RUN;
 use crate::json::{self, Json};
 use crate::sandbox::PublishedPort;
 use miniserde::json::Object;
@@ -178,6 +179,12 @@ fn ports(app: &str, fields: &Fields) -> Result<Vec<PublishedPort>> {
 
 pub(crate) fn apply(bay: &mut BaySettings, apps: &[AppDef]) -> Result<()> {
     let env = app_env(apps)?;
+    bay.package_sources = apps
+        .iter()
+        .filter(|app| !app.packages.is_empty())
+        .map(|app| app.name.clone())
+        .chain((!bay.packages.is_empty()).then(|| "packages".to_string()))
+        .collect();
     let mut seen = BTreeSet::new();
     bay.packages = apps
         .iter()
@@ -195,6 +202,11 @@ pub(crate) fn apply(bay: &mut BaySettings, apps: &[AppDef]) -> Result<()> {
         .filter_map(|app| Some((app.name.clone(), app.run.clone()?)))
         .chain(std::mem::take(&mut bay.run))
         .collect();
+    if bay.run.contains_key(DOCKERD_RUN) {
+        bail!(
+            "apps.{DOCKERD_RUN}: hangar runs Docker under that name; rename the app"
+        );
+    }
     bay.ports = bay_ports(&bay.name, apps, &bay.host_ports)?;
     bay.apps = apps
         .iter()
@@ -429,6 +441,16 @@ mod tests {
               "env": {"MODE": "one", "A": "a"},
               "run": "a serve"},
         "b": {"packages": ["path:/p2", "path:/p3"], "env": {"MODE": "one"}}}"#;
+
+    #[test]
+    fn an_app_run_named_dockerd_is_refused() {
+        let config = r#"{"apps": {"dockerd": {"run": "serve"}},
+            "bays": [{"name": "default", "proxy": null, "apps": ["dockerd"]}]}"#;
+        assert_eq!(
+            error(config),
+            "apps.dockerd: hangar runs Docker under that name; rename the app"
+        );
+    }
 
     #[test]
     fn packages_and_env_merge_key_by_key() {

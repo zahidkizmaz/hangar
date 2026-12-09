@@ -23,12 +23,7 @@
           pkgs = nixpkgs.legacyPackages.${system};
           cli = pkgs.callPackage ./nix/cli.nix { };
           msb = pkgs.callPackage ./nix/microsandbox.nix { };
-          bay = lib.nixosSystem {
-            modules = [
-              ./nix/bay/configuration.nix
-              { nixpkgs.hostPlatform = system; }
-            ];
-          };
+          bay-base-image = pkgs.callPackage ./nix/bay/base.nix { };
         in
         {
           # hangar plus the msb it drives; it reads ~/.config/hangar.
@@ -45,7 +40,8 @@
         }
         # A bay is a Linux VM; macOS builds aarch64-linux's (docs/nix.md).
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          bay-image = pkgs.callPackage ./nix/image.nix { inherit (bay.config.system.build) toplevel; };
+          inherit bay-base-image;
+          bay-image = pkgs.callPackage ./nix/bay/dev.nix { base = bay-base-image; };
         }
       );
 

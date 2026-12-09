@@ -1,10 +1,11 @@
 //! The msb (microsandbox) backend: the only module that knows its CLI.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use super::{BoxState, Egress, Mount, MountMode, Sandbox, VmSpec, Volume};
-use crate::error::{Result, bail};
+use crate::error::{Context, Result, bail};
 use crate::{json, process};
 
 const HOST_ALIAS: &str = "host.microsandbox.internal";
@@ -99,6 +100,14 @@ impl Sandbox for Msb {
         run(&["image", "inspect", image]).is_ok()
     }
 
+    fn image_labels(&self, image: &str) -> Result<BTreeMap<String, String>> {
+        if !self.image_present(image) {
+            run(&["pull", "-q", image])?;
+        }
+        let inspect = run(&["image", "inspect", "--format", "json", image])?;
+        labels_of(&String::from_utf8_lossy(&inspect)).context(image)
+    }
+
     fn load_image(&self, tag: &str, archive: Stdio) -> Result<()> {
         let mut load = process::command("msb");
         load.args(["load", "-q", "--tag", tag]).stdin(archive);
@@ -157,6 +166,21 @@ fn copy_out_args(vm: &str, guest: &str, host: &Path) -> Vec<String> {
 #[derive(miniserde::Deserialize)]
 struct Inspect {
     status: String,
+}
+
+#[derive(miniserde::Deserialize)]
+struct ImageInspect {
+    config: ImageConfig,
+}
+
+#[derive(miniserde::Deserialize)]
+struct ImageConfig {
+    labels: Option<BTreeMap<String, String>>,
+}
+
+fn labels_of(json: &str) -> Result<BTreeMap<String, String>> {
+    let image: ImageInspect = json::from_str(json)?;
+    Ok(image.config.labels.unwrap_or_default())
 }
 
 fn exec_args<'a>(
@@ -221,10 +245,8 @@ fn create_args(spec: &VmSpec) -> Vec<String> {
     if let Some(entrypoint) = spec.entrypoint {
         args.extend(["--entrypoint".into(), entrypoint.into()]);
     }
-    if let Some(init) = spec.init {
-        // Trap: else systemd mounts its own tmpfs over /run, hiding the
-        // mounts under it.
-        args.extend(["--init", init, "--tmpfs", "/run"].map(String::from));
+    for path in spec.tmpfs {
+        args.extend(["--tmpfs".into(), (*path).into()]);
     }
     if let Some(disk) = spec.disk {
         args.extend(["--root-disk".into(), disk.into()]);
@@ -321,7 +343,7 @@ fn call(args: &[&str], stdin: Option<&[u8]>, what: &str) -> Result<Vec<u8>> {
 mod tests {
     use super::{
         copy_out_args, create_args, exec_args, is_not_found,
-        is_volume_not_found, shell_args, volume_create_args,
+        is_volume_not_found, labels_of, shell_args, volume_create_args,
     };
     use crate::sandbox::{Egress, Mount, MountMode, VmSpec, Volume};
     use std::path::Path;
@@ -340,7 +362,7 @@ mod tests {
                 guest: "/var/lib/pilot",
                 size: "40G",
             }],
-            init: Some("/sbin/init"),
+            tmpfs: &["/run"],
             egress: Egress::HostPort(14322),
             publish: &[(3100, 3100)],
             mounts: &[Mount {
@@ -365,8 +387,6 @@ mod tests {
                 "4",
                 "--memory",
                 "6G",
-                "--init",
-                "/sbin/init",
                 "--tmpfs",
                 "/run",
                 "--root-disk",
@@ -387,6 +407,45 @@ mod tests {
     }
 
     #[test]
+    fn a_bay_boots_without_init_on_a_fresh_run() {
+        let spec = VmSpec {
+            name: "n",
+            image: "img",
+            cpus: 1,
+            memory: "1G",
+            disk: None,
+            entrypoint: None,
+            volumes: &[],
+            tmpfs: &["/run"],
+            egress: Egress::Open,
+            publish: &[],
+            mounts: &[],
+            env: &[],
+        };
+        let args = create_args(&spec);
+        assert!(args.windows(2).any(|w| w == ["--tmpfs", "/run"]));
+        assert!(!args.iter().any(|arg| arg == "--init"));
+    }
+
+    #[test]
+    fn image_labels_reads_the_config_labels() {
+        let labels = labels_of(
+            r#"{"config": {"labels": {"dev.hangar.features": "docker"},
+                "user": null}, "os": "linux"}"#,
+        )
+        .unwrap();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels["dev.hangar.features"], "docker");
+        assert!(
+            labels_of(r#"{"config": {"labels": null}}"#)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(labels_of(r#"{"config": {}}"#).unwrap().is_empty());
+        assert!(labels_of("{}").is_err());
+    }
+
+    #[test]
     fn create_args_open_egress_has_no_net_flags() {
         let spec = VmSpec {
             name: "hangar-proxy-p",
@@ -396,7 +455,7 @@ mod tests {
             disk: None,
             entrypoint: None,
             volumes: &[],
-            init: None,
+            tmpfs: &[],
             egress: Egress::Open,
             publish: &[(14321, 14321), (14322, 14322)],
             mounts: &[Mount {
@@ -443,7 +502,7 @@ mod tests {
             disk: None,
             entrypoint: Some("/bin/proxy"),
             volumes: &[],
-            init: None,
+            tmpfs: &[],
             egress: Egress::Open,
             publish: &[],
             mounts: &[Mount {
@@ -474,7 +533,7 @@ mod tests {
             disk: None,
             entrypoint: None,
             volumes: &[],
-            init: None,
+            tmpfs: &[],
             egress: Egress::OpenAndHostPort(8080),
             publish: &[(17323, 17323)],
             mounts: &[],
@@ -500,7 +559,7 @@ mod tests {
             disk: None,
             entrypoint: None,
             volumes: &[],
-            init: None,
+            tmpfs: &[],
             egress: Egress::Remote("192.0.2.7".into(), 14322),
             publish: &[],
             mounts: &[],

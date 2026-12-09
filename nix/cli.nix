@@ -4,6 +4,7 @@
   stdenv,
   rustPlatform,
   libsecret,
+  util-linux,
 }:
 let
   cargo = lib.importTOML ../Cargo.toml;
@@ -27,6 +28,7 @@ rustPlatform.buildRustPackage {
       ../examples/local-infisical/hangar.json
       ../examples/local-agent-vault/hangar.json
       ../examples/remote-agent-vault/hangar.json
+      ../examples/alpine-bay/hangar.json
     ];
   };
   cargoLock.lockFile = ../Cargo.lock;
@@ -34,6 +36,8 @@ rustPlatform.buildRustPackage {
   # Only a debug build takes the CLI tests' fake keychain; a release one
   # would call the real keychain.
   checkType = "debug";
+  # The guest's run scripts, tested on Linux only, need setsid.
+  nativeCheckInputs = lib.optional stdenv.hostPlatform.isLinux util-linux;
 
   # The keychain tool is called by this absolute path, never via PATH.
   env = lib.optionalAttrs stdenv.hostPlatform.isLinux {

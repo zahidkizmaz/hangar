@@ -33,7 +33,22 @@ stop)
   esac
   exit 0 ;;
 rm) rm -f "$fake/vm-$4"; exit 0 ;;
-load) exit 0 ;;
+load)
+  # load -q --tag REF: only loaded images are cached.
+  touch "$fake/image-$(printf %s "$4" | tr /: __)"
+  exit 0 ;;
+pull) exit 0 ;;
+image)
+  # image inspect [--format json] REF: each image has hangar's bay image
+  # labels, or $HANGAR_FAKE/labels.
+  if [ "$3" != --format ]; then
+    [ -f "$fake/image-$(printf %s "$3" | tr /: __)" ]
+    exit
+  fi
+  labels='{"dev.hangar.features":"packages,docker"}'
+  [ ! -f "$fake/labels" ] || labels=$(cat "$fake/labels")
+  printf '{"config":{"labels":%s}}\n' "$labels"
+  exit 0 ;;
 volume)
   # volume inspect NAME | create --kind disk --size N -q NAME | rm NAME
   case $2 in
@@ -61,15 +76,16 @@ exec)
 *) echo "unexpected msb call: $*" >&2; exit 2 ;;
 esac
 
-# Every bay exec names its user: the apps' commands run as pilot,
-# hangar's own steps (files, packages) as root. Root never looks a
+# Every bay exec names its user: the apps, files and nix run as pilot,
+# hangar's own records and files under /etc as root. Root never looks a
 # program up on PATH or starts a login shell: pilot can sway both.
 want=root
 case "$1 $2" in
 "sh -c")
   case $4 in
   hangar-run | hangar-runs | hangar-run-stop | hangar-setup-check | \
-    hangar-file | hangar-docker)
+    hangar-file | hangar-docker | hangar-profile | hangar-install | \
+    hangar-remove | hangar-cache)
     want=pilot ;;
   esac ;;
 "rm -f" | "sh -l" | "sh -lc") want=pilot ;;
@@ -94,7 +110,7 @@ case "$1 $2" in
   fails "$4"
   case $4 in
   "") ;; # sh -c true: is the VM exec-ready
-  hangar-booted) echo running ;;
+  hangar-ready | hangar-prepare) ;;
   hangar-infisical)
     # The token on stdin; a test's server answers once this file exists.
     cat >"$fake/hangar-infisical"
@@ -109,6 +125,11 @@ case "$1 $2" in
     mkdir -p "$fake/profile"
     touch "$fake/profile/${installable##*#}" ;;
   hangar-packages) cat "$fake/hangar-packages-save" 2>/dev/null || echo '{}' ;;
+  hangar-remove)
+    # hangar-remove <profile> <element>…
+    shift 5
+    for element in "$@"; do rm -f "$fake/profile/$element"; done ;;
+  hangar-cache) ;;
   hangar-profile)
     elements=$(find "$fake/profile" -type f 2>/dev/null |
       sed 's|.*/\(.*\)|"\1":{}|' | paste -sd, -)
@@ -118,28 +139,25 @@ case "$1 $2" in
     cat >"$fake/vmfs$5"
     chmod "$6" "$fake/vmfs$5" ;;
   hangar-run)
-    # hangar-run <unit> <command> <description> …: a file per active
-    # unit holds its description and the proxy env and CA it started with.
-    wanted="$7 $(cat "$fake/hangar-proxy-env" "$fake/hangar-ca" 2>/dev/null |
+    # hangar-run <runs> <name> <command> <marker> …: a file per active
+    # run holds its marker and the proxy env and CA it started with.
+    run="$fake/hangar-run-$6"
+    wanted="$8 $(cat "$fake/hangar-proxy-env" "$fake/hangar-ca" 2>/dev/null |
       cksum)"
-    if [ "$(cat "$fake/$5" 2>/dev/null)" = "$wanted" ]; then
+    if [ "$(cat "$run" 2>/dev/null)" = "$wanted" ]; then
       echo running; exit
     fi
-    [ ! -f "$fake/$5" ] || again=re
-    echo "$wanted" >"$fake/$5"
+    [ ! -f "$run" ] || again=re
+    echo "$wanted" >"$run"
     echo "${again}started" ;;
   hangar-runs)
-    for unit in "$fake"/hangar-run-*.service; do
-      [ ! -f "$unit" ] || echo "${unit##*/} loaded active running"
+    for run in "$fake"/hangar-run-*; do
+      [ ! -f "$run" ] || echo "${run##*/hangar-run-} active"
     done ;;
-  hangar-run-stop) rm -f "$fake/$5" ;;
+  hangar-run-stop) rm -f "$fake/hangar-run-$6" ;;
   hangar-setup-check) cat "$fake/setup-check" 2>/dev/null || echo needed ;;
   *) cat >"$fake/$4" ;;
   esac ;;
-"nix profile")
-  # nix profile remove --profile <profile> <element>…
-  shift 5
-  for element in "$@"; do rm -f "$fake/profile/$element"; done ;;
 "sh -l" | "sh -lc") echo "shell: $*" ;;
 "rm -f")
   shift 3

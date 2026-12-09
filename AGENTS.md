@@ -54,13 +54,14 @@ overview), `docs/usage.md`, `docs/configuration.md`, `docs/proxy-kinds.md` and
   branches on an app name.
 - The published image ships no agent tools (each bay's `packages`
   instead).
-- The bay image is declarative NixOS (`nix/bay/configuration.nix`). Bays
-  boot its systemd (`VmSpec.init`) and `up` waits for it; hangar never
-  restores snapshots. Daemon restarts are systemd units
-  (`hangar-proxy-env.path`), not hangar's execs.
-- In a bay, root's execs name absolute programs and never start a login
-  shell, and the image's `PATH` never holds hangar's package profile.
-  Pilot can't write anything root runs or reads.
+- A bay has no init system: any image meeting the guest contract
+  (`src/guest.rs`, docs/configuration.md) works. hangar's images are
+  `nix/bay/base.nix` (busybox, no nix) and `nix/bay/dev.nix` on top.
+  Apps and dockerd are `setsid` runs with pidfiles in a tmpfs `/run`;
+  never bring systemd back.
+- In a bay, root's execs go through `guest::root_command`
+  (`PATH=/bin:/sbin:/usr/bin:/usr/sbin`, `/bin/sh`, no login shell).
+  Pilot can't write anything root runs or reads; nix runs as pilot.
 - Only `src/sandbox/<backend>.rs` knows its backend; the rest goes
   through the `Sandbox` trait.
 - Logs never contain secrets at any level: log argv and paths, never

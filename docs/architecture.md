@@ -91,30 +91,39 @@ proxy is only health-checked.
 
 `bay::reconcile`, each step named in its errors (`bay work: packages: …`):
 
-1. **vm**: resolve and check the mounts (see [Mounts](#mounts)), then
+1. **image**: the image's features, from its `dev.hangar.features`
+   label or the bay's `imageFeatures`; a bay needing `packages` on an
+   image without nix fails here, before anything is created.
+2. **vm**: resolve and check the mounts (see [Mounts](#mounts)), then
    plan. A new VM gets its image (loaded first through `imageLoader`
    when set), the data volume `hangar-bay-<name>-data` at
-   `/var/lib/pilot`, `/sbin/init` as its init, the egress and the published
-   ports.
-2. **boot**: wait up to 2 minutes until systemd says `running` or
-   `degraded`.
-3. **proxy env**: `proxy::access` gets the CA, the egress and the login.
+   `/var/lib/pilot`, a tmpfs `/run`, the egress and the published ports.
+3. **boot**: wait up to 2 minutes until root can exec in the VM.
+4. **prepare**: as root, add `pilot` to `/etc/passwd` and `/etc/group`
+   if missing, create hangar's folders, and write
+   `/etc/profile.d/hangar.sh` (`src/guest.rs`). Every `up` runs it.
+5. **proxy env**: `proxy::access` gets the CA, the egress and the login.
    As root over stdin, `up` writes the CA bundle
    (`/var/lib/hangar/ca-bundle.crt`: the image's CAs plus the proxy's),
    then `/etc/hangar/proxy.env` (root:pilot 0640: the proxy URL with the
    login, `NO_PROXY`, the CA variables, and the CA's SHA-256 in a header,
    so a new CA alone changes it too). Each replaces the old file only
-   when it changed. Then it waits for Docker.
-4. **packages**: reconcile hangar's nix profile (below).
-5. **copies**: the `copy` mounts (`src/files.rs`).
-6. **env**: `/etc/hangar/bay.env`, the bay's `env`.
-7. **setup checks**: each app's setup `check`; an app that fails it is
-   skipped in the next step.
-8. **apps**: start each run entry as the transient user unit
-   `hangar-run-<name>.service` in pilot's user manager. Its description
-   holds a hash of the command, `bay.env`, the copies record, the proxy
-   env and the CA bundle, so an entry whose inputs changed restarts.
-   Units no app lists are stopped.
+   when it changed.
+6. **docker** (with the `docker` feature): start the `dockerd` run, as
+   apps start below, and wait for it to answer.
+7. **packages** (with the `packages` feature): reconcile hangar's nix
+   profile (below).
+8. **copies**: the `copy` mounts (`src/files.rs`).
+9. **env**: `/etc/hangar/bay.env`, the bay's `env`.
+10. **setup checks**: each app's setup `check`; an app that fails it is
+    skipped in the next step.
+11. **apps**: start each run entry as pilot with `setsid sh -lc`, its own
+    session, logging to `/var/lib/hangar/runs/<name>.log`. Its pidfile in
+    `/run/hangar/runs` holds its PID and start time, so a reused PID never
+    counts as the run. Next to it, a hash of the command, `bay.env`, the
+    copies record, the proxy env and the CA bundle: an entry whose inputs
+    changed restarts. Runs no app lists are stopped, their whole process
+    group.
 
 `down` stops bays, then proxies. `restart` is `down`, then `up`. `rm`
 stops and removes the VM; with `--data` it also deletes the bay's folder
@@ -173,45 +182,39 @@ Every path comes from `src/dirs.rs`, per the XDG Base Directory spec.
 
 Apps never run as root. Every bay `exec` names its user.
 
-- root: the CA bundle, the proxy env, the package reconcile and cache
-  fill, the env file.
-- `pilot` (uid 1000, home `/home/pilot`): run entries (units in its own
-  user manager), setup and its check, copies, `exec`, `logs` and `setup`.
-  Docker is pilot's rootless daemon; nix goes through `nix-daemon`, which
-  doesn't trust pilot. No sudo.
+- root: the boot prep, the CA bundle, the proxy env, the env file and
+  hangar's package record.
+- `pilot` (uid 1000, home `/home/pilot`): runs (apps and `dockerd`),
+  setup and its check, copies, nix, `exec`, `logs` and `setup`. Docker is
+  rootless and nix is single-user, both pilot's. No sudo.
 
 Root never follows, sources or executes a path pilot can write: mount and
-copy targets are in `~`, root's execs name absolute programs and never
-start a login shell, and pilot's folders are declared in the image under
-root-owned parents.
+copy targets are in `~`, and root's execs set
+`PATH=/bin:/sbin:/usr/bin:/usr/sbin`, name `/bin/sh` and never start a
+login shell. In hangar's images those folders hold root-owned real files
+only; pilot's tools are in `/opt/hangar` and `/nix`.
 
 ## The bay image
 
-`nix/bay/configuration.nix` is the bay as a NixOS system, and
-`nix/image.nix` packs it (`dockerTools.streamLayeredImage`, with the Nix
-DB) behind `/sbin/init`. Its `Env` is only
-`PATH=/run/wrappers/bin:/run/current-system/sw/bin`, the `PATH` of root's
-`sh -c` steps, so it never holds hangar's profile.
+`nix/bay/base.nix` builds the base image (`dockerTools.buildLayeredImage`,
+one layer, no `/nix`): static busybox in `/bin` as real files, the CA
+bundle, root in `/etc/passwd`, and an `/etc/profile` that sources
+`/etc/profile.d/*.sh`. `nix/bay/dev.nix` builds the dev image on it
+(`streamLayeredImage`, with the Nix DB): a `buildEnv` of the tools linked
+at `/opt/hangar`, `nix.conf` for single-user nix, `/etc/gitconfig`,
+`/etc/subuid` and `/etc/subgid`, and static setuid `newuidmap` and
+`newgidmap` in `/usr/bin`. `/nix` is pilot's; the store paths in the image
+stay root's.
 
-- Boot (msb): `msb create --init /sbin/init --tmpfs /run`. agentd sets up the
-  VM (mounts, network, `/etc/hosts`, `resolv.conf`), appends to
-  `/etc/profile` and the CA bundle, then execs `/sbin/init`. Both
-  appended files are copies, so the append never writes into the store.
-  hangar never restores snapshots: they lose `--init`.
-- Daemons: socket-activated `nix-daemon` and pilot's rootless `docker`
-  (lingering, so it starts without a login). Both read
-  `EnvironmentFile=-/etc/hangar/proxy.env`. The `hangar-proxy-env.path`
-  unit watches that file and restarts both when hangar replaces it; it
-  resets docker's start limit first, since boot and the first proxy env
-  already use two of its three starts a minute.
-- Shells: a sandbox exec is no PAM login, so `environment.extraInit` sets
-  `USER`, `LOGNAME` and `XDG_RUNTIME_DIR` and sources `proxy.env` and
-  `bay.env` with `set -a`.
-- Privileges left: `newuidmap`/`newgidmap` for rootless Docker and
-  setuid `unix_chkpwd`; `su`, `sg`, `newgrp`, `mount`, `umount` and sudo
-  are off.
-- Known gap: with `sandbox = false`, pilot's nix builds run unsandboxed
-  as nixbld.
+- Boot (msb): `msb create --tmpfs /run`, no init: msb's agentd is PID 1.
+  It sets up the VM (mounts, network, `/etc/hosts`, `resolv.conf`) and
+  appends to `/etc/profile` and the CA bundle. `/run` starts empty, so a
+  restarted VM has no stale pidfile; `up` starts every run again.
+- Shells: a sandbox exec is no PAM login. `/etc/profile.d/hangar.sh` sets
+  `USER`, `LOGNAME` and `XDG_RUNTIME_DIR`, sources `proxy.env` and
+  `bay.env` with `set -a`, and puts `/opt/hangar/bin` and hangar's
+  profile first on `PATH`.
+- Known gap: with `sandbox = false`, pilot's nix builds run unsandboxed.
 
 ## Config
 
@@ -257,7 +260,9 @@ refuses two things publishing one host port. No code outside
 - `src/http.rs`, `src/process.rs`, `src/json.rs`, `src/error.rs`: helpers.
 - `config/defaults.json`, `config/apps/*.json`: the only copy of the
   defaults and the built-in apps.
-- `nix/bay/configuration.nix`, `nix/image.nix`: the bay image.
+- `nix/bay/base.nix`, `nix/bay/dev.nix`: the bay images.
+- `src/guest.rs`: what hangar runs in a bay: the root `PATH`, the boot
+  prep, the CA lookup, runs and image features.
 - `nix/module.nix`, `nix/nixos.nix`, `nix/darwin.nix`: the modules;
   `nix/cli.nix` builds the binary, `nix/microsandbox.nix` packages msb.
 - `tests/cli.rs`: integration tests; `nix/tests/module.nix` renders the
