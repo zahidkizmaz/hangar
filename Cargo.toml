@@ -21,16 +21,16 @@ codegen-units = 1
 strip = true
 
 [dependencies]
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23.1"
 clap = { version = "4.6.7", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
-jiff = "0.2.39"
+jiff = "1.1.0"
 libc = "0.2.191"
 log = "0.4.35"
 miniserde = "0.1.46"
 percent-encoding = "2.3.2"
-ring = "0.17.14"
-rustls-pki-types = { version = "1.15.1", features = ["std"] }
-ureq = { version = "3.5.1", default-features = false, features = ["rustls"] }
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 
 # Dev tools, run through cargo-run-bin (`cargo install cargo-run-bin
 # cargo-binstall`): `cargo nextest`, `cargo llvm-cov` and `cargo deny` use
@@ -38,4 +38,4 @@ ureq = { version = "3.5.1", default-features = false, features = ["rustls"] }
 [package.metadata.bin]
 cargo-nextest = { version = "0.9.151", locked = true }
 cargo-llvm-cov = { version = "0.9.1", locked = true }
-cargo-deny = { version = "0.20.2", locked = true }
+cargo-deny = { version = "0.22.0", locked = true }

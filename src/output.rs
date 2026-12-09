@@ -427,7 +427,7 @@ fn state_rows(report: &Report, overview: &Overview) -> Vec<Vec<String>> {
             let kind = last.map_or("-", |change| change.resource.as_str());
             vec![one(name), one(kind), one("-"), one("-"), one("-")]
         };
-        row.push(one(&last.map(result_text).unwrap_or_default()));
+        row.push(one(&last.map_or_default(result_text)));
         row
     });
     spread(std::iter::once(header).chain(rows).collect())
@@ -906,8 +906,7 @@ mod tests {
             health: None,
             address: Some("127.0.0.1:3100".into()),
             published: state
-                .map(|_| vec![ProxyPort::proxy(3100, 3100)])
-                .unwrap_or_default(),
+                .map_or_default(|_| vec![ProxyPort::proxy(3100, 3100)]),
         }
     }
 

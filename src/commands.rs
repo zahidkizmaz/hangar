@@ -620,13 +620,10 @@ fn confirm(name: &str, doomed: &Doomed, prompt: &dyn Prompt) -> Result<bool> {
     let volume = doomed
         .volume
         .as_ref()
-        .map(|volume| format!(" and the volume {volume}"))
-        .unwrap_or_default();
-    let tokens = doomed
-        .tokens
-        .as_ref()
-        .map(|_| format!(" and its tokens in {}", crate::keychain::STORE))
-        .unwrap_or_default();
+        .map_or_default(|volume| format!(" and the volume {volume}"));
+    let tokens = doomed.tokens.as_ref().map_or_default(|_| {
+        format!(" and its tokens in {}", crate::keychain::STORE)
+    });
     prompt.confirm(&format!(
         "Delete {}{volume}{tokens}?",
         doomed.folder.display()

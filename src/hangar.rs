@@ -222,8 +222,7 @@ fn check_ports(
         let egress = proxy.egress().host_port();
         let published: Vec<u16> = proxy
             .managed()
-            .map(|managed| managed.vm().publish)
-            .unwrap_or_default()
+            .map_or_default(|managed| managed.vm().publish)
             .iter()
             .map(|port| port.host)
             .collect();

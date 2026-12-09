@@ -9,20 +9,20 @@
 }:
 let
   # Renovate bumps the version; update the three hashes in the same PR.
-  version = "0.7.13";
+  version = "0.7.16";
 
   releases = {
     aarch64-darwin = {
       asset = "darwin-aarch64";
-      hash = "sha256-XrU8oda+s2yqZNGWAihLnON4cu/zQKjbBUKrkbWAjJY=";
+      hash = "sha256-uTQd98yaGX+xeIxbPdezLPcDZhX38aD30xaF/Z44WtE=";
     };
     x86_64-linux = {
       asset = "linux-x86_64";
-      hash = "sha256-xBru/AUOl/Qs1VzlXME578E8buLcNx6NMMMlowWlw7E=";
+      hash = "sha256-HwnscFe/zMtw4XE+thBh8V+nWbReFHdZ6wswqn9cs70=";
     };
     aarch64-linux = {
       asset = "linux-aarch64";
-      hash = "sha256-vZX7xRlUwsIAd8eCJiFXv1rtF7NxfF1ElNnTQDXzQyw=";
+      hash = "sha256-R+LjI48x2RTroqfnzjKISNpGc6FFfvIiL3FYn+Hab4M=";
     };
   };
 
@@ -35,6 +35,7 @@ stdenv.mkDerivation {
   inherit version;
 
   src = fetchurl {
+    name = "microsandbox-${version}-${release.asset}.tar.gz";
     url = "https://github.com/superradcompany/microsandbox/releases/download/v${version}/microsandbox-${release.asset}.tar.gz";
     inherit (release) hash;
   };

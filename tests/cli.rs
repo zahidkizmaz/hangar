@@ -1,5 +1,3 @@
-#![expect(clippy::unwrap_used, reason = "test helpers panic on setup errors")]
-
 mod fakes;
 
 use std::fs;
