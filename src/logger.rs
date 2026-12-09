@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
 struct Logger {
@@ -77,7 +77,7 @@ impl Logger {
             let _ = writeln!(stderr, "{message}");
             return;
         }
-        let line = line(&Zoned::now(), record.level(), &message);
+        let line = line(&ZonedDateTime::now(), record.level(), &message);
         let indent = if UNDER_HEADING.load(Ordering::Relaxed) {
             "  "
         } else {
@@ -92,7 +92,7 @@ impl Logger {
             return;
         }
         let line = file_line(
-            &Zoned::now(),
+            &ZonedDateTime::now(),
             record.level(),
             &record.args().to_string(),
         );
@@ -115,7 +115,7 @@ fn append(path: &Path, line: &str) -> io::Result<()> {
     file.write_all(format!("{line}\n").as_bytes())
 }
 
-fn file_line(now: &Zoned, level: Level, message: &str) -> String {
+fn file_line(now: &ZonedDateTime, level: Level, message: &str) -> String {
     let level = level.as_str().to_lowercase();
     format!(
         "{} {level} {}",
@@ -139,7 +139,7 @@ pub(crate) fn level(
     }
 }
 
-fn line(now: &Zoned, level: Level, message: &str) -> String {
+fn line(now: &ZonedDateTime, level: Level, message: &str) -> String {
     let level = level.as_str().to_lowercase();
     format!("{}  {level:<5}  {message}", now.strftime("%H:%M:%S"))
 }
@@ -178,10 +178,10 @@ mod tests {
     use jiff::Timestamp;
     use jiff::tz::{TimeZone, offset};
 
-    fn at(secs: i64, hours: i8) -> jiff::Zoned {
+    fn at(secs: i64, hours: i8) -> jiff::ZonedDateTime {
         Timestamp::from_second(secs)
             .unwrap()
-            .to_zoned(TimeZone::fixed(offset(hours)))
+            .to_zoned_datetime(TimeZone::fixed(offset(hours)))
     }
 
     #[test]

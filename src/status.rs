@@ -284,9 +284,7 @@ fn proxy_status(hangar: &Hangar, name: &str, proxy: &dyn Proxy) -> ProxyStatus {
         image: managed.map(|managed| managed.vm().image),
         health: probeable.then(|| proxy.health()),
         address: proxy.egress().proxy_address(),
-        published: managed
-            .map(|managed| managed.vm().publish)
-            .unwrap_or_default(),
+        published: managed.map_or_default(|managed| managed.vm().publish),
     }
 }
 

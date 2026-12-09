@@ -117,8 +117,7 @@ impl Sandbox for FakeSandbox {
                 .map(|mount| {
                     let owner = mount
                         .owner
-                        .map(|(uid, gid)| format!(":{uid}:{gid}"))
-                        .unwrap_or_default();
+                        .map_or_default(|(uid, gid)| format!(":{uid}:{gid}"));
                     let file = if mount.file { ":file" } else { "" };
                     format!(
                         "{}:{}:{:?}{owner}{file}",
