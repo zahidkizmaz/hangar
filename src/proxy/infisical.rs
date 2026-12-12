@@ -15,7 +15,7 @@ use crate::http;
 use crate::sandbox::{Egress, MountMode, Sandbox};
 use crate::secret::Secret;
 
-const IMAGE: &str = "infisical/cli:0.45.14@sha256:bc775aab39b2ad2a776353505a345d7df2113a74fde383adf534c14584f3439f";
+const IMAGE: &str = "infisical/cli:0.45.15@sha256:eff3cc9d73af9a41e4f5cfaa894f4b6140cee9c80d6ffdc877afb36f467e72e4";
 const PORT: u16 = 17323;
 const USER: &str = "x-agent-vault";
 const CA_PATH: &str = "/_agent-vault/ca";
